@@ -10,16 +10,16 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, ProtocolObject, Sel};
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSBackingStoreType, NSBezelStyle, NSBezierPath,
-    NSBox, NSBoxType, NSButton, NSColor, NSDragOperation, NSDraggingContext, NSDraggingItem, NSDraggingSession,
-    NSDraggingSource, NSEvent, NSEventMask, NSFloatingWindowLevel, NSGraphicsContext, NSImage, NSImageView, NSPanel,
-    NSResponder, NSScreen, NSStackView, NSTextField, NSTrackingArea, NSTrackingAreaOptions, NSView,
-    NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSBackingStoreType, NSBezierPath, NSButton, NSColor, NSDragOperation, NSDraggingContext, NSDraggingItem,
+    NSDraggingSession, NSDraggingSource, NSEvent, NSEventMask, NSFloatingWindowLevel, NSGraphicsContext, NSImage,
+    NSImageView, NSPanel, NSResponder, NSScreen, NSStackView, NSTextField, NSTrackingArea, NSTrackingAreaOptions,
+    NSView, NSWindowCollectionBehavior, NSWindowStyleMask,
 };
 use objc2_core_foundation::CFRetained;
 use objc2_core_graphics::{CGContext, CGImage};
 use objc2_foundation::{
-    NSArray, NSBundle, NSError, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSTimer, NSURL,
+    NSArray, NSBundle, NSEdgeInsets, NSError, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSTimer,
+    NSURL,
 };
 use objc2_user_notifications::{
     UNAuthorizationOptions, UNMutableNotificationContent, UNNotificationRequest, UNUserNotificationCenter,
@@ -28,17 +28,21 @@ use objc2_user_notifications::{
 use crate::capture::Shot;
 use crate::output::{self, in_background};
 use crate::settings::{Confirmation, PreviewHiding, Settings};
-use crate::{assets, editor, geometry, pin, recognize, settings, upload};
+use crate::{assets, editor, geometry, glass, pin, recognize, settings, upload};
 
 /// Largest thumbnail size in points.
-const MAX_SIZE: NSSize = NSSize::new(220.0, 160.0);
+const MAX_SIZE: NSSize = NSSize::new(240.0, 176.0);
 const MARGIN: f64 = 16.0;
 const BUTTON_SIZE: f64 = 28.0;
-/// Button inset from the thumbnail edge.
-const INSET: f64 = 6.0;
-const BUTTON_GAP: f64 = 8.0;
+const CLOSE_SIZE: f64 = 24.0;
+/// Capsule padding inside the bottom glass action bar.
+const BAR_PAD_X: f64 = 6.0;
+const BAR_PAD_Y: f64 = 4.0;
+/// Overlay inset from the thumbnail edge.
+const INSET: f64 = 8.0;
+const BUTTON_GAP: f64 = 4.0;
 const AUTO_HIDE_SECONDS: f64 = 6.0;
-const POPUP_SECONDS: f64 = 1.5;
+const POPUP_SECONDS: f64 = 1.6;
 /// How many points the mouse has to move for a click to become a drag.
 const DRAG_THRESHOLD: f64 = 4.0;
 
@@ -73,8 +77,9 @@ struct ThumbnailIvars {
     /// The screenshot was already copied, saved or dragged.
     handled: Cell<bool>,
     auto_hide: bool,
+    hovered: Cell<bool>,
     press: Cell<Option<NSPoint>>,
-    buttons: RefCell<Vec<Retained<NSButton>>>,
+    overlays: RefCell<Vec<Retained<NSView>>>,
     timer: RefCell<Option<Retained<NSTimer>>>,
 }
 
@@ -94,39 +99,44 @@ define_class!(
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, _dirty: NSRect) {
             let bounds = self.bounds();
-            let shape = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(bounds, 10.0, 10.0);
+            let shape = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(bounds, 12.0, 12.0);
             NSGraphicsContext::saveGraphicsState_class();
             shape.addClip();
-            NSColor::colorWithWhite_alpha(0.12, 0.95).setFill();
+            NSColor::colorWithWhite_alpha(0.11, 0.96).setFill();
             shape.fill();
             if let Some(context) = NSGraphicsContext::currentContext().map(|c| c.CGContext()) {
                 CGContext::draw_image(Some(&context), self.ivars().image_rect, Some(&self.ivars().image));
             }
-            // Dimming under the buttons, otherwise they are invisible on a light screenshot.
-            if self.ivars().buttons.borrow().first().is_some_and(|b| !b.isHidden()) {
-                NSColor::colorWithWhite_alpha(0.0, 0.45).setFill();
+            // Gentle scrim on hover keeps focus on the Liquid Glass controls without hiding the shot.
+            if self.ivars().hovered.get() {
+                NSColor::colorWithWhite_alpha(0.0, 0.14).setFill();
                 shape.fill();
             }
             NSGraphicsContext::restoreGraphicsState_class();
-            NSColor::colorWithWhite_alpha(1.0, 0.35).setStroke();
+            NSColor::colorWithWhite_alpha(1.0, 0.28).setStroke();
             shape.setLineWidth(1.0);
             shape.stroke();
         }
 
         #[unsafe(method(mouseEntered:))]
         fn mouse_entered(&self, _event: &NSEvent) {
-            self.set_buttons_hidden(false);
+            self.set_overlays_visible(true);
             self.cancel_timer();
         }
 
         #[unsafe(method(mouseExited:))]
         fn mouse_exited(&self, _event: &NSEvent) {
-            self.set_buttons_hidden(true);
+            self.set_overlays_visible(false);
             self.schedule_hide();
         }
 
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
+            if event.clickCount() == 2 {
+                self.ivars().press.set(None);
+                self.open_editor();
+                return;
+            }
             self.ivars().press.set(Some(event.locationInWindow()));
         }
 
@@ -166,11 +176,7 @@ define_class!(
 
         #[unsafe(method(editImage:))]
         fn edit_image(&self, _sender: Option<&AnyObject>) {
-            let ivars = self.ivars();
-            editor::open(self.mtm(), ivars.image.clone(), ivars.scale, Some(ivars.shot.clone()), "Screenshot");
-            // The editor takes care of the screenshot from here.
-            ivars.handled.set(true);
-            dismiss(Dismissal::Done);
+            self.open_editor();
         }
 
         // Recognized text goes to the clipboard, the screenshot stays in the preview.
@@ -222,7 +228,7 @@ define_class!(
 );
 
 impl ThumbnailView {
-    fn new(mtm: MainThreadMarker, size: NSSize, row: Vec<(&[u8], Sel)>, ivars: ThumbnailIvars) -> Retained<Self> {
+    fn new(mtm: MainThreadMarker, size: NSSize, row: Vec<(&[u8], Sel, &str)>, ivars: ThumbnailIvars) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(ivars);
         let this: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: NSRect::new(NSPoint::ZERO, size)] };
 
@@ -240,36 +246,70 @@ impl ThumbnailView {
         };
         this.addTrackingArea(&area);
 
-        let step = BUTTON_SIZE + BUTTON_GAP;
-        let row_left = size.width / 2.0 - row_width(row.len()) / 2.0;
-        let close = (assets::X, sel!(closePreview:), NSPoint::new(INSET, size.height - BUTTON_SIZE - INSET));
-        let buttons: Vec<_> = std::iter::once(close)
-            .chain(
-                row.into_iter()
-                    .enumerate()
-                    .map(|(i, (icon, action))| (icon, action, NSPoint::new(row_left + i as f64 * step, INSET))),
-            )
-            .map(|(icon, action, origin)| this.add_button(mtm, icon, action, origin))
+        // Top-left Liquid Glass circular close pill.
+        let close_btn = this.icon_button(mtm, assets::X, 13.0, sel!(closePreview:), "Close", CLOSE_SIZE);
+        let close_frame =
+            NSRect::new(NSPoint::new(INSET, size.height - CLOSE_SIZE - INSET), NSSize::new(CLOSE_SIZE, CLOSE_SIZE));
+        let close_pill = glass::surface(mtm, close_frame, CLOSE_SIZE / 2.0, true, false, &close_btn);
+        close_pill.setAlphaValue(0.0);
+        close_pill.setHidden(true);
+        this.addSubview(&close_pill);
+
+        // Bottom floating Liquid Glass capsule with action buttons.
+        let buttons: Vec<Retained<NSView>> = row
+            .into_iter()
+            .map(|(icon, action, title)| {
+                let button = this.icon_button(mtm, icon, 15.0, action, title, BUTTON_SIZE);
+                button.into_super().into_super()
+            })
             .collect();
-        *this.ivars().buttons.borrow_mut() = buttons;
-        this.set_buttons_hidden(true);
+        let stack = NSStackView::stackViewWithViews(&NSArray::from_retained_slice(&buttons), mtm);
+        stack.setSpacing(BUTTON_GAP);
+        stack.setEdgeInsets(NSEdgeInsets { top: BAR_PAD_Y, left: BAR_PAD_X, bottom: BAR_PAD_Y, right: BAR_PAD_X });
+        let bar_size = NSSize::new(bar_width(buttons.len()), bar_height());
+        let bar_frame = NSRect::new(NSPoint::new((size.width - bar_size.width) / 2.0, INSET), bar_size);
+        let bar_pill = glass::surface(mtm, bar_frame, bar_size.height / 2.0, true, false, &stack);
+        bar_pill.setAlphaValue(0.0);
+        bar_pill.setHidden(true);
+        this.addSubview(&bar_pill);
+
+        *this.ivars().overlays.borrow_mut() = vec![close_pill, bar_pill];
         this
     }
 
-    fn add_button(&self, mtm: MainThreadMarker, icon: &[u8], action: Sel, origin: NSPoint) -> Retained<NSButton> {
-        let image = assets::icon(icon, 15.0).unwrap_or_default();
+    fn icon_button(
+        &self,
+        mtm: MainThreadMarker,
+        icon: &[u8],
+        icon_size: f64,
+        action: Sel,
+        title: &str,
+        side: f64,
+    ) -> Retained<NSButton> {
+        let image = assets::icon(icon, icon_size).unwrap_or_default();
         let button = unsafe { NSButton::buttonWithImage_target_action(&image, Some(self), Some(action), mtm) };
-        button.setBezelStyle(NSBezelStyle::Circular);
-        button.setFrame(NSRect::new(origin, NSSize::new(BUTTON_SIZE, BUTTON_SIZE)));
-        self.addSubview(&button);
+        button.setBordered(false);
+        button.setContentTintColor(Some(&NSColor::labelColor()));
+        button.widthAnchor().constraintEqualToConstant(side).setActive(true);
+        button.heightAnchor().constraintEqualToConstant(side).setActive(true);
+        glass::describe(&button, title, title);
         button
     }
 
-    fn set_buttons_hidden(&self, hidden: bool) {
-        for button in self.ivars().buttons.borrow().iter() {
-            button.setHidden(hidden);
+    fn set_overlays_visible(&self, visible: bool) {
+        self.ivars().hovered.set(visible);
+        for overlay in self.ivars().overlays.borrow().iter() {
+            glass::set_visible(overlay, visible, 0.14, 0.10);
         }
         self.setNeedsDisplay(true);
+    }
+
+    fn open_editor(&self) {
+        let ivars = self.ivars();
+        editor::open(self.mtm(), ivars.image.clone(), ivars.scale, Some(ivars.shot.clone()), "Screenshot");
+        // The editor takes care of the screenshot from here.
+        ivars.handled.set(true);
+        dismiss(Dismissal::Done);
     }
 
     /// Hides the preview after a few seconds without hover, if auto hide is on.
@@ -342,8 +382,6 @@ pub fn show(mtm: MainThreadMarker, image: CFRetained<CGImage>, scale: f64, shot:
     );
 
     let panel = floating_panel(mtm, frame);
-    // Buttons over the screenshot are always dark, regardless of the system appearance.
-    panel.setAppearance(NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }).as_deref());
     let ivars = ThumbnailIvars {
         image,
         image_rect,
@@ -351,8 +389,9 @@ pub fn show(mtm: MainThreadMarker, image: CFRetained<CGImage>, scale: f64, shot:
         shot,
         handled: Cell::new(handled),
         auto_hide,
+        hovered: Cell::new(false),
         press: Cell::new(None),
-        buttons: RefCell::new(Vec::new()),
+        overlays: RefCell::new(Vec::new()),
         timer: RefCell::new(None),
     };
     let view = ThumbnailView::new(mtm, size, row, ivars);
@@ -411,23 +450,22 @@ fn popup(mtm: MainThreadMarker, text: &str, shot: &Shot) {
     }
 }
 
-/// Short banner at the bottom of the screen.
+/// Short Liquid Glass confirmation banner at the bottom of the screen.
 pub fn popup_on(mtm: MainThreadMarker, text: &str, screen: &NSScreen) {
     hide_popup();
 
-    let icon = NSImageView::imageViewWithImage(&assets::icon(assets::CHECK, 16.0).unwrap_or_default(), mtm);
-    icon.setContentTintColor(Some(&NSColor::whiteColor()));
+    let icon = NSImageView::imageViewWithImage(&assets::icon(assets::CHECK, 15.0).unwrap_or_default(), mtm);
+    icon.setContentTintColor(Some(&NSColor::systemGreenColor()));
     let label = NSTextField::labelWithString(&NSString::from_str(text), mtm);
-    label.setFont(Some(&assets::font(13.0)));
-    label.setTextColor(Some(&NSColor::whiteColor()));
+    label.setFont(Some(&assets::semibold_font(13.0)));
+    label.setTextColor(Some(&NSColor::labelColor()));
     let row = NSStackView::stackViewWithViews(
         &NSArray::from_retained_slice(&[icon.into_super().into_super(), label.into_super().into_super()]),
         mtm,
     );
     row.setSpacing(8.0);
-    let size = row.fittingSize();
-    let padding = NSSize::new(16.0, 10.0);
-    let panel_size = NSSize::new(size.width + 2.0 * padding.width, size.height + 2.0 * padding.height);
+    row.setEdgeInsets(NSEdgeInsets { top: 9.0, left: 16.0, bottom: 9.0, right: 16.0 });
+    let panel_size = row.fittingSize();
 
     let visible = screen.visibleFrame();
     let frame = NSRect::new(
@@ -437,16 +475,12 @@ pub fn popup_on(mtm: MainThreadMarker, text: &str, screen: &NSScreen) {
     let panel = floating_panel(mtm, frame);
     panel.setIgnoresMouseEvents(true);
 
-    let background = NSBox::new(mtm);
-    background.setBoxType(NSBoxType::Custom);
-    background.setBorderWidth(0.0);
-    background.setCornerRadius(panel_size.height / 2.0);
-    background.setFillColor(&NSColor::colorWithWhite_alpha(0.1, 0.85));
-    background.setFrame(NSRect::new(NSPoint::ZERO, panel_size));
-    row.setFrame(NSRect::new(NSPoint::new(padding.width, padding.height), size));
-    background.addSubview(&row);
-    panel.setContentView(Some(&background));
+    let surface =
+        glass::surface(mtm, NSRect::new(NSPoint::ZERO, panel_size), panel_size.height / 2.0, false, true, &row);
+    surface.setAlphaValue(0.0);
+    panel.setContentView(Some(&surface));
     panel.orderFrontRegardless();
+    glass::set_alpha(&surface, 1.0, 0.14);
 
     let fire = RcBlock::new(|_timer: NonNull<NSTimer>| hide_popup());
     unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(POPUP_SECONDS, false, &fire) };
@@ -530,28 +564,35 @@ pub fn to_cocoa(mtm: MainThreadMarker, global: NSRect) -> NSRect {
 }
 
 /// Bottom row preview buttons from left to right.
-fn button_row() -> Vec<(&'static [u8], Sel)> {
+fn button_row() -> Vec<(&'static [u8], Sel, &'static str)> {
     let mut row = vec![
-        (assets::SQUARE_PEN, sel!(editImage:)),
-        (assets::COPY, sel!(copyImage:)),
-        (assets::SAVE, sel!(saveImage:)),
-        (assets::CLOUD_UPLOAD, sel!(uploadImage:)),
-        (assets::SCAN_TEXT, sel!(recognizeText:)),
-        (assets::PIN, sel!(pinImage:)),
+        (assets::SQUARE_PEN, sel!(editImage:), "Edit"),
+        (assets::COPY, sel!(copyImage:), "Copy"),
+        (assets::SAVE, sel!(saveImage:), "Save"),
+        (assets::CLOUD_UPLOAD, sel!(uploadImage:), "Upload"),
+        (assets::SCAN_TEXT, sel!(recognizeText:), "Recognize Text"),
+        (assets::PIN, sel!(pinImage:), "Pin"),
     ];
     if !settings::upload_enabled() {
-        row.retain(|(icon, _)| *icon != assets::CLOUD_UPLOAD);
+        row.retain(|(icon, ..)| *icon != assets::CLOUD_UPLOAD);
     }
     row
 }
 
-fn row_width(buttons: usize) -> f64 {
-    buttons as f64 * (BUTTON_SIZE + BUTTON_GAP) - BUTTON_GAP
+fn bar_width(buttons: usize) -> f64 {
+    buttons as f64 * (BUTTON_SIZE + BUTTON_GAP) - BUTTON_GAP + 2.0 * BAR_PAD_X
 }
 
-/// Preview size is the thumbnail, but not smaller than the buttons need. Close button on top, the row below.
+fn bar_height() -> f64 {
+    BUTTON_SIZE + 2.0 * BAR_PAD_Y
+}
+
+/// Preview size is the thumbnail, but not smaller than the glass pills need.
 fn frame_size(image: NSSize, buttons: usize) -> NSSize {
-    NSSize::new(image.width.max(row_width(buttons) + 2.0 * INSET), image.height.max(2.0 * BUTTON_SIZE + 3.0 * INSET))
+    NSSize::new(
+        image.width.max(bar_width(buttons) + 2.0 * INSET),
+        image.height.max(CLOSE_SIZE + bar_height() + 3.0 * INSET),
+    )
 }
 
 /// Fits the screenshot size into the limit, keeping proportions. Small screenshots are not stretched.
@@ -573,18 +614,18 @@ mod tests {
     #[test]
     fn thumbnail_keeps_aspect_and_never_upscales() {
         // a wide screenshot hits the width
-        assert_eq!(fit(NSSize::new(2580.0, 1080.0), MAX_SIZE), NSSize::new(220.0, 92.0));
+        assert_eq!(fit(NSSize::new(2580.0, 1080.0), MAX_SIZE), NSSize::new(240.0, 100.0));
         // a tall one hits the height
-        assert_eq!(fit(NSSize::new(400.0, 1200.0), MAX_SIZE), NSSize::new(53.0, 160.0));
+        assert_eq!(fit(NSSize::new(400.0, 1200.0), MAX_SIZE), NSSize::new(59.0, 176.0));
         // a small one stays as is
         assert_eq!(fit(NSSize::new(100.0, 60.0), MAX_SIZE), NSSize::new(100.0, 60.0));
     }
 
     #[test]
     fn frame_fits_buttons_around_small_thumbnail() {
-        // a narrow and short screenshot widens for a row of 6 buttons and the close button
-        assert_eq!(frame_size(NSSize::new(53.0, 40.0), 6), NSSize::new(220.0, 74.0));
+        // a narrow and short screenshot widens for a glass pill of 6 buttons and the close pill
+        assert_eq!(frame_size(NSSize::new(53.0, 40.0), 6), NSSize::new(216.0, 84.0));
         // a large one keeps the thumbnail size
-        assert_eq!(frame_size(NSSize::new(220.0, 92.0), 6), NSSize::new(220.0, 92.0));
+        assert_eq!(frame_size(NSSize::new(240.0, 100.0), 6), NSSize::new(240.0, 100.0));
     }
 }

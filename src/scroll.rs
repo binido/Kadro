@@ -25,14 +25,15 @@ use objc2_core_graphics::{
     CGWarpMouseCursorPosition,
 };
 use objc2_foundation::{
-    NSArray, NSError, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSTimer, NSURL, ns_string,
+    NSArray, NSEdgeInsets, NSError, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSTimer, NSURL,
+    ns_string,
 };
 use objc2_screen_capture_kit::{SCContentFilter, SCScreenshotManager, SCStreamConfiguration};
 
 use crate::capture::{self, Kind, Shot};
 use crate::settings::Settings;
 use crate::stitch::{Frame, Push, Stitcher};
-use crate::{assets, output, preview};
+use crate::{glass, output, preview};
 
 const ACCESSIBILITY_SETTINGS_URL: &str =
     "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
@@ -76,6 +77,8 @@ struct Session {
     tries: u32,
     limit: usize,
     hud: Retained<NSPanel>,
+    hud_surface: Retained<NSView>,
+    hud_row: Retained<NSStackView>,
     border: Retained<NSWindow>,
     status: Retained<NSTextField>,
     start_buttons: Vec<Retained<NSButton>>,
@@ -143,15 +146,20 @@ define_class!(
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, _dirty: NSRect) {
             let bounds = self.bounds();
-            let border = NSBezierPath::bezierPathWithRect(NSRect::new(
+            let rect = NSRect::new(
                 NSPoint::new(bounds.origin.x + 1.5, bounds.origin.y + 1.5),
                 NSSize::new(bounds.size.width - 3.0, bounds.size.height - 3.0),
-            ));
+            );
+            let border = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rect, 4.0, 4.0);
+            // Dark outer halo keeps the dashed accent frame readable over light or matching surfaces.
+            border.setLineWidth(3.0);
+            NSColor::colorWithWhite_alpha(0.0, 0.38).setStroke();
+            border.stroke();
             border.setLineWidth(2.0);
             let dash = [6.0, 4.0];
             // SAFETY: the two-length array lives until the end of the call.
             unsafe { border.setLineDash_count_phase(dash.as_ptr(), 2, 0.0) };
-            NSColor::systemPinkColor().setStroke();
+            NSColor::controlAccentColor().setStroke();
             border.stroke();
         }
     }
@@ -214,35 +222,33 @@ fn open(
         button.setKeyEquivalent(&NSString::from_str(key));
         button
     };
-    let start_buttons = vec![
-        button("Scroll Down", sel!(scrollDown:), "\r"),
-        button("Scroll Up", sel!(scrollUp:), ""),
-        button("Scroll Myself", sel!(scrollManually:), ""),
-    ];
+    let scroll_down = button("Scroll Down", sel!(scrollDown:), "\r");
+    glass::set_primary_button(&scroll_down);
+    let start_buttons =
+        vec![scroll_down, button("Scroll Up", sel!(scrollUp:), ""), button("Scroll Myself", sel!(scrollManually:), "")];
     let done = button("Done", sel!(finishScrolling:), "");
+    glass::set_primary_button(&done);
     done.setHidden(true);
     let cancel = button("Cancel", sel!(cancelScrolling:), "\u{1b}");
     let status = NSTextField::labelWithString(ns_string!("Choose how to scroll"), mtm);
-    status.setFont(Some(&assets::font(13.0)));
+    status.setFont(Some(&glass::tabular_font(13.0)));
+    status.setTextColor(Some(&NSColor::labelColor()));
     let mut views: Vec<Retained<NSView>> = vec![Retained::into_super(Retained::into_super(status.clone()))];
     views.extend(start_buttons.iter().map(|b| Retained::into_super(Retained::into_super(b.clone()))));
     views.push(Retained::into_super(Retained::into_super(done.clone())));
     views.push(Retained::into_super(Retained::into_super(cancel)));
     let row = NSStackView::stackViewWithViews(&NSArray::from_retained_slice(&views), mtm);
     row.setSpacing(8.0);
+    row.setEdgeInsets(NSEdgeInsets { top: 8.0, left: 16.0, bottom: 8.0, right: 14.0 });
     let size = row.fittingSize();
-    let size = NSSize::new(size.width + 24.0, size.height + 16.0);
-    row.setFrame(NSRect::new(NSPoint::new(12.0, 8.0), NSSize::new(size.width - 24.0, size.height - 16.0)));
 
-    // The control window goes below the area, or inside it at the bottom edge if there is no room below.
+    // The control capsule goes below the area, or inside it at the bottom edge if there is no room below.
     let cocoa = preview::to_cocoa(mtm, area);
-    let below = cocoa.origin.y - size.height - 10.0;
-    let y = if below > 0.0 { below } else { cocoa.origin.y + 10.0 };
-    let x = cocoa.origin.x + (cocoa.size.width - size.width) / 2.0;
+    let frame = hud_frame(cocoa, size);
     let hud: Retained<HudPanel> = unsafe {
         msg_send![
             HudPanel::alloc(mtm),
-            initWithContentRect: NSRect::new(NSPoint::new(x, y), size),
+            initWithContentRect: frame,
             styleMask: NSWindowStyleMask::Borderless,
             backing: NSBackingStoreType::Buffered,
             defer: false,
@@ -253,13 +259,14 @@ fn open(
     // By default the panel hides when Kadro is inactive, and the scrolled app may take focus.
     hud.setHidesOnDeactivate(false);
     hud.setLevel(NSScreenSaverWindowLevel);
-    hud.setBackgroundColor(Some(&NSColor::windowBackgroundColor()));
+    hud.setOpaque(false);
+    hud.setHasShadow(true);
+    hud.setBackgroundColor(Some(&NSColor::clearColor()));
     hud.setCollectionBehavior(
         NSWindowCollectionBehavior::CanJoinAllSpaces | NSWindowCollectionBehavior::FullScreenAuxiliary,
     );
-    if let Some(content) = hud.contentView() {
-        content.addSubview(&row);
-    }
+    let hud_surface = glass::surface(mtm, NSRect::new(NSPoint::ZERO, size), size.height / 2.0, true, true, &row);
+    hud.setContentView(Some(&hud_surface));
 
     let frame = NSRect::new(
         NSPoint::new(cocoa.origin.x - 3.0, cocoa.origin.y - 3.0),
@@ -301,12 +308,30 @@ fn open(
         tries: 0,
         limit,
         hud,
+        hud_surface,
+        hud_row: row,
         border,
         status,
         start_buttons,
         done,
         timer: None,
     }));
+}
+
+fn hud_frame(cocoa: NSRect, size: NSSize) -> NSRect {
+    let below = cocoa.origin.y - size.height - 12.0;
+    let y = if below > 12.0 { below } else { cocoa.origin.y + 12.0 };
+    let x = cocoa.origin.x + (cocoa.size.width - size.width) / 2.0;
+    NSRect::new(NSPoint::new(x, y), size)
+}
+
+/// Refits and re-centers the Liquid Glass HUD capsule when buttons or status text change.
+fn refit_hud(mtm: MainThreadMarker, session: &Session) {
+    let size = session.hud_row.fittingSize();
+    let frame = hud_frame(preview::to_cocoa(mtm, session.area), size);
+    session.hud.setFrame_display(frame, true);
+    session.hud_surface.setFrame(NSRect::new(NSPoint::ZERO, size));
+    glass::set_corner_radius(&session.hud_surface, size.height / 2.0);
 }
 
 /// Starts scrolling in the chosen mode. Automatic mode needs Accessibility permission.
@@ -326,6 +351,7 @@ fn begin(mtm: MainThreadMarker, mode: Mode) {
         session.done.setKeyEquivalent(ns_string!("\r"));
         let hint = if mode == Mode::Manual { "Scroll slowly, then press Return" } else { "Scrolling… Esc stops" };
         session.status.setStringValue(&NSString::from_str(hint));
+        refit_hud(mtm, session);
     });
     grab();
 }
@@ -373,7 +399,10 @@ fn received(frame: Option<Frame>) {
         let hint = (mode != Mode::Manual).then_some(expected);
         let pushed = stitcher.push(&frame, hint);
         let height = stitcher.height();
-        session.status.setStringValue(&NSString::from_str(&format!("{height} px. Return finishes, Esc cancels")));
+        session.status.setStringValue(&NSString::from_str(&format!("{height} px")));
+        if let Some(mtm) = MainThreadMarker::new() {
+            refit_hud(mtm, session);
+        }
         match pushed {
             _ if height >= session.limit => Next::Finish,
             Push::Added(_) => session.stepped(mode),

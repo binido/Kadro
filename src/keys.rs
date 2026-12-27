@@ -4,6 +4,7 @@
 
 pub const A: u16 = 0;
 pub const S: u16 = 1;
+pub const F: u16 = 3;
 pub const H: u16 = 4;
 pub const Z: u16 = 6;
 pub const X: u16 = 7;
@@ -25,6 +26,7 @@ pub const RETURN: u16 = 36;
 pub const L: u16 = 37;
 pub const N: u16 = 45;
 pub const M: u16 = 46;
+pub const SPACE: u16 = 49;
 pub const DELETE: u16 = 51;
 pub const ESCAPE: u16 = 53;
 /// Enter on the numeric keypad.

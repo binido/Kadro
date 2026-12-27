@@ -339,6 +339,16 @@ fn now(format: &str) -> String {
     formatter.stringFromDate(&NSDate::now()).to_string()
 }
 
+/// Example file name with extension for the Settings preview.
+pub fn preview_file_name(template: &str, format: Format) -> String {
+    let ext = match format {
+        Format::Auto => Format::Png.extension(),
+        other => other.extension(),
+    };
+    let name = file_name(template, &now("yyyy-MM-dd"), &now("HH.mm.ss"), "Region", "Safari");
+    format!("{name}.{ext}")
+}
+
 /// File name from the template with {date}, {time}, {mode} and {app} placeholders.
 fn file_name(template: &str, date: &str, time: &str, mode: &str, app: &str) -> String {
     let render = |template: &str| {

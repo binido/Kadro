@@ -22,7 +22,7 @@ use objc2_core_graphics::{
 use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSObject, NSPoint, NSRect, NSSize, NSString, ns_string};
 
 use crate::bridge::{self, number};
-use crate::{assets, capture, geometry, keys, output, scroll};
+use crate::{capture, geometry, glass, keys, output, scroll};
 
 /// Magnifier side in points and how many screenshot pixels it shows on each axis.
 const LOUPE_SIZE: f64 = 120.0;
@@ -116,10 +116,12 @@ define_class!(
                 Mode::Window => {
                     if let Some(target) = HOVERED.get() {
                         let rect = self.local_rect(target.frame);
-                        NSColor::selectedContentBackgroundColor().colorWithAlphaComponent(0.3).setFill();
-                        NSRectFill(rect);
-                        NSColor::selectedContentBackgroundColor().setStroke();
-                        NSBezierPath::strokeRect(rect);
+                        let highlight = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rect, 10.0, 10.0);
+                        NSColor::controlAccentColor().colorWithAlphaComponent(0.24).setFill();
+                        highlight.fill();
+                        highlight.setLineWidth(2.0);
+                        NSColor::controlAccentColor().setStroke();
+                        highlight.stroke();
                         // Windows above the selected one will not be in the screenshot, so the highlight does not cover them.
                         TARGETS.with_borrow(|targets| {
                             for above in targets.iter().take_while(|t| t.id != target.id) {
@@ -274,19 +276,27 @@ impl SelectionView {
         ));
         let attributes = text_attributes();
         let size = unsafe { text.sizeWithAttributes(Some(&attributes)) };
-        let padding = NSSize::new(6.0, 3.0);
+        let padding = NSSize::new(8.0, 4.0);
+        let badge_size = NSSize::new(size.width + 2.0 * padding.width, size.height + 2.0 * padding.height);
+        let bounds = self.bounds();
         let mut origin = NSPoint::new(
-            selection.origin.x + selection.size.width - size.width - 2.0 * padding.width,
-            selection.origin.y - size.height - 2.0 * padding.height - 6.0,
+            selection.origin.x + selection.size.width - badge_size.width,
+            selection.origin.y - badge_size.height - 8.0,
         );
-        if origin.y < 0.0 {
-            origin.y = selection.origin.y + selection.size.height + 6.0;
+        if origin.y < 6.0 {
+            origin.y = selection.origin.y + selection.size.height + 8.0;
         }
-        origin.x = origin.x.max(0.0);
-        let badge =
-            NSRect::new(origin, NSSize::new(size.width + 2.0 * padding.width, size.height + 2.0 * padding.height));
-        NSColor::colorWithWhite_alpha(0.0, 0.7).setFill();
-        NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(badge, 4.0, 4.0).fill();
+        if origin.y + badge_size.height > bounds.size.height - 6.0 {
+            origin.y = (selection.origin.y + 8.0).min(bounds.size.height - badge_size.height - 6.0);
+        }
+        origin.x = origin.x.clamp(6.0, (bounds.size.width - badge_size.width - 6.0).max(6.0));
+        let badge = NSRect::new(origin, badge_size);
+        let pill = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(badge, 6.0, 6.0);
+        NSColor::colorWithWhite_alpha(0.08, 0.80).setFill();
+        pill.fill();
+        pill.setLineWidth(1.0);
+        NSColor::colorWithWhite_alpha(1.0, 0.22).setStroke();
+        pill.stroke();
         unsafe {
             text.drawAtPoint_withAttributes(
                 NSPoint::new(origin.x + padding.width, origin.y + padding.height),
@@ -318,7 +328,7 @@ impl SelectionView {
             origin.y = at.y - offset - LOUPE_SIZE;
         }
         let frame = NSRect::new(origin, NSSize::new(LOUPE_SIZE, LOUPE_SIZE));
-        let clip = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(frame, 8.0, 8.0);
+        let clip = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(frame, 12.0, 12.0);
 
         NSGraphicsContext::saveGraphicsState_class();
         clip.addClip();
@@ -348,9 +358,20 @@ impl SelectionView {
             NSPoint::new(frame.origin.x + half * cell, frame.origin.y + half * cell),
             NSSize::new(cell, cell),
         );
+        // Dual-contrast center reticle and outer ring stay crisp over pure white or pure black pixels.
+        let reticle = NSBezierPath::bezierPathWithRect(center);
+        reticle.setLineWidth(2.5);
+        NSColor::colorWithWhite_alpha(0.0, 0.55).setStroke();
+        reticle.stroke();
+        reticle.setLineWidth(1.0);
         NSColor::whiteColor().setStroke();
-        NSBezierPath::strokeRect(center);
-        clip.setLineWidth(2.0);
+        reticle.stroke();
+
+        clip.setLineWidth(3.0);
+        NSColor::colorWithWhite_alpha(0.0, 0.45).setStroke();
+        clip.stroke();
+        clip.setLineWidth(1.5);
+        NSColor::colorWithWhite_alpha(1.0, 0.9).setStroke();
         clip.stroke();
     }
 
@@ -361,7 +382,7 @@ impl SelectionView {
 }
 
 fn text_attributes() -> Retained<NSDictionary<NSString, AnyObject>> {
-    let font = assets::font(12.0);
+    let font = glass::tabular_font(12.0);
     let color = NSColor::whiteColor();
     let keys = unsafe { [NSFontAttributeName, NSForegroundColorAttributeName] };
     NSDictionary::from_slices(&keys, &[&*font as &AnyObject, &*color as &AnyObject])

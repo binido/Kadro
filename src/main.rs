@@ -11,6 +11,7 @@ mod capture;
 mod document;
 mod editor;
 mod geometry;
+mod glass;
 mod hotkeys;
 mod keys;
 mod library;

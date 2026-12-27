@@ -4,20 +4,20 @@ use std::cell::{Cell, OnceCell, RefCell};
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject, Sel};
-use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
+use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSApplication, NSBeep, NSBezelStyle, NSButton, NSCellImagePosition, NSColor,
     NSColorSpace, NSColorWell, NSColorWellStyle, NSControl, NSControlStateValueOff, NSControlStateValueOn,
-    NSControlTextEditingDelegate, NSEvent, NSEventModifierFlags, NSGridCell, NSGridCellPlacement, NSGridView,
-    NSImageView, NSLayoutAttribute, NSLineBreakMode, NSModalResponseOK, NSOpenPanel, NSPopUpButton, NSResponder,
-    NSSecureTextField, NSStackView, NSTabView, NSTabViewController, NSTabViewControllerTabStyle, NSTabViewItem,
-    NSTextAlignment, NSTextField, NSTextFieldDelegate, NSUserInterfaceItemIdentification,
-    NSUserInterfaceLayoutOrientation, NSView, NSViewController, NSWindow, NSWindowCollectionBehavior,
-    NSWindowStyleMask, NSWindowToolbarStyle, NSWorkspace,
+    NSControlTextEditingDelegate, NSEvent, NSEventModifierFlags, NSFontAttributeName, NSForegroundColorAttributeName,
+    NSGridCell, NSGridCellPlacement, NSGridView, NSImageView, NSLayoutAttribute, NSLineBreakMode, NSModalResponseOK,
+    NSOpenPanel, NSPopUpButton, NSResponder, NSSecureTextField, NSStackView, NSTabView, NSTabViewController,
+    NSTabViewControllerTabStyle, NSTabViewItem, NSTextAlignment, NSTextField, NSTextFieldDelegate,
+    NSUserInterfaceItemIdentification, NSUserInterfaceLayoutOrientation, NSView, NSViewController, NSWindow,
+    NSWindowCollectionBehavior, NSWindowStyleMask, NSWindowToolbarStyle, NSWorkspace,
 };
 use objc2_foundation::{
-    NSArray, NSLocale, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRange, NSRect, NSSize, NSString, NSURL,
-    ns_string,
+    NSArray, NSAttributedString, NSDictionary, NSLocale, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRange,
+    NSRect, NSSize, NSString, NSURL, ns_string,
 };
 use objc2_service_management::{SMAppService, SMAppServiceStatus};
 
@@ -27,7 +27,7 @@ use crate::settings::{
     LibraryLimit, LinkExpiry, LinkKind, LinkPolicy, PreviewHiding, ScrollLimit, ScrollSpeed, Settings,
     WindowBackground,
 };
-use crate::{assets, keys, library, output, recognize, updates, upload};
+use crate::{assets, glass, keys, library, output, recognize, updates, upload};
 
 const MARGIN: f64 = 24.0;
 const FIELD_WIDTH: f64 = 240.0;
@@ -51,7 +51,16 @@ struct ControllerIvars {
     show_nothing: OnceCell<Retained<NSButton>>,
     copy: OnceCell<Retained<NSButton>>,
     save: OnceCell<Retained<NSButton>>,
+    hide_preview: RefCell<Vec<Retained<NSButton>>>,
+    confirm_without_preview: RefCell<Vec<Retained<NSButton>>>,
+    window_color: OnceCell<Retained<NSColorWell>>,
     directory: OnceCell<Retained<NSButton>>,
+    file_name_preview: OnceCell<Retained<NSTextField>>,
+    library_limit: RefCell<Vec<Retained<NSButton>>>,
+    clear_library: OnceCell<Retained<NSButton>>,
+    link_expiry: RefCell<Vec<Retained<NSButton>>>,
+    public_url: OnceCell<Retained<NSTextField>>,
+    test_button: OnceCell<Retained<NSButton>>,
     /// Result of the storage connection check.
     test_status: OnceCell<Retained<NSTextField>>,
     shortcuts: RefCell<Vec<Retained<ShortcutButton>>>,
@@ -82,7 +91,10 @@ define_class!(
                     }
                 }
                 Some(key) => settings::set_string(&key, &value),
-                None => settings::set_string(settings::FILE_NAME_TEMPLATE, &value),
+                None => {
+                    settings::set_string(settings::FILE_NAME_TEMPLATE, &value);
+                    self.update_file_name_preview();
+                }
             }
         }
     }
@@ -102,6 +114,7 @@ define_class!(
         fn change_after_capture(&self, sender: &NSButton) {
             store_choice::<AfterCapture>(sender);
             self.update_destinations();
+            self.update_capture_controls();
         }
 
         #[unsafe(method(changeEscAction:))]
@@ -137,6 +150,7 @@ define_class!(
         #[unsafe(method(changeWindowBackground:))]
         fn change_window_background(&self, sender: &NSButton) {
             store_choice::<WindowBackground>(sender);
+            self.update_capture_controls();
         }
 
         #[unsafe(method(changeRecognitionLanguage:))]
@@ -165,6 +179,7 @@ define_class!(
         #[unsafe(method(changeLinkKind:))]
         fn change_link_kind(&self, sender: &NSButton) {
             store_choice::<LinkKind>(sender);
+            self.update_upload_controls();
         }
 
         #[unsafe(method(changeLinkExpiry:))]
@@ -178,18 +193,31 @@ define_class!(
             let Some(status) = self.ivars().test_status.get() else { return };
             let storage = upload::Storage::load();
             if !storage.is_configured() {
+                status.setTextColor(Some(&NSColor::systemRedColor()));
                 return status.setStringValue(ns_string!("Fill in the bucket and both keys first."));
             }
-            status.setStringValue(ns_string!("Testing…"));
+            if let Some(button) = self.ivars().test_button.get() {
+                button.setEnabled(false);
+                button.setTitle(ns_string!("Testing…"));
+            }
+            status.setTextColor(Some(&NSColor::secondaryLabelColor()));
+            status.setStringValue(ns_string!("Checking bucket access…"));
             output::in_background(move || {
                 let result = storage.test();
                 dispatch2::DispatchQueue::main().exec_async(move || {
-                    let text = match result {
-                        Ok(()) => "Connection works: Kadro can upload to this bucket.".to_string(),
-                        Err(message) => message,
+                    let (ok, text) = match result {
+                        Ok(()) => (true, "Connection works: Kadro can upload to this bucket.".to_string()),
+                        Err(message) => (false, message),
                     };
                     CONTROLLER.with_borrow(|c| {
-                        if let Some(status) = c.as_ref().and_then(|c| c.ivars().test_status.get()) {
+                        let Some(c) = c.as_ref() else { return };
+                        if let Some(button) = c.ivars().test_button.get() {
+                            button.setEnabled(true);
+                            button.setTitle(ns_string!("Test Connection"));
+                        }
+                        if let Some(status) = c.ivars().test_status.get() {
+                            let color = if ok { NSColor::systemGreenColor() } else { NSColor::systemRedColor() };
+                            status.setTextColor(Some(&color));
                             status.setStringValue(&NSString::from_str(&text));
                         }
                     });
@@ -247,6 +275,7 @@ define_class!(
         #[unsafe(method(toggleLibrary:))]
         fn toggle_library(&self, sender: &NSButton) {
             settings::set_flag(settings::LIBRARY, is_on(sender));
+            self.update_saving_controls();
         }
 
         #[unsafe(method(clearLibrary:))]
@@ -285,6 +314,7 @@ define_class!(
         #[unsafe(method(changeFormat:))]
         fn change_format(&self, sender: &NSButton) {
             store_choice::<Format>(sender);
+            self.update_file_name_preview();
         }
 
         #[unsafe(method(changeCursor:))]
@@ -375,6 +405,51 @@ impl Controller {
             nothing.setEnabled(on > 0);
         }
     }
+
+    /// Enables conditional capture controls only when their parent mode applies.
+    fn update_capture_controls(&self) {
+        let current = Settings::load();
+        let preview_on = current.after_capture == AfterCapture::Preview;
+        let nothing_on = current.after_capture == AfterCapture::Nothing;
+        for button in self.ivars().hide_preview.borrow().iter() {
+            button.setEnabled(preview_on);
+        }
+        for button in self.ivars().confirm_without_preview.borrow().iter() {
+            button.setEnabled(nothing_on);
+        }
+        if let Some(color) = self.ivars().window_color.get() {
+            color.setHidden(current.window_background != WindowBackground::Color);
+        }
+    }
+
+    fn update_saving_controls(&self) {
+        let on = Settings::load().library;
+        for button in self.ivars().library_limit.borrow().iter() {
+            button.setEnabled(on);
+        }
+        if let Some(clear) = self.ivars().clear_library.get() {
+            clear.setEnabled(on);
+        }
+    }
+
+    fn update_file_name_preview(&self) {
+        let Some(preview) = self.ivars().file_name_preview.get() else { return };
+        let current = Settings::load();
+        let example = output::preview_file_name(&current.file_name_template, current.format);
+        preview.setStringValue(&NSString::from_str(&format!("Example: {example}")));
+    }
+
+    fn update_upload_controls(&self) {
+        let storage = upload::Storage::load();
+        let signed = storage.links == LinkKind::Presigned;
+        let public = storage.links == LinkKind::Public;
+        for button in self.ivars().link_expiry.borrow().iter() {
+            button.setEnabled(signed);
+        }
+        if let Some(field) = self.ivars().public_url.get() {
+            field.setEnabled(public);
+        }
+    }
 }
 
 struct ShortcutIvars {
@@ -395,7 +470,8 @@ define_class!(
         fn start_recording(&self, _sender: Option<&AnyObject>) {
             hotkeys::unregister_all();
             self.ivars().recording.set(true);
-            self.setTitle(ns_string!("Type Shortcut…"));
+            self.setBezelColor(Some(&NSColor::controlAccentColor()));
+            self.set_styled_title("Type Shortcut…", &assets::semibold_font(12.5), &NSColor::whiteColor());
             if let Some(window) = self.window() {
                 window.makeFirstResponder(Some(self));
             }
@@ -454,8 +530,30 @@ impl ShortcutButton {
     }
 
     fn refresh_title(&self) {
-        let title = self.action().shortcut().map_or_else(|| "Record Shortcut".into(), Shortcut::display);
-        self.setTitle(&NSString::from_str(&title));
+        self.setBezelColor(None);
+        match self.action().shortcut() {
+            Some(shortcut) => {
+                self.set_styled_title(&shortcut.display(), &glass::semibold_tabular_font(12.5), &NSColor::labelColor());
+            }
+            None => {
+                self.set_styled_title("Record Shortcut", &assets::font(12.5), &NSColor::secondaryLabelColor());
+            }
+        }
+    }
+
+    fn set_styled_title(&self, text: &str, font: &objc2_app_kit::NSFont, color: &NSColor) {
+        // SAFETY: system text attribute keys live for the whole process.
+        let keys = unsafe { [NSFontAttributeName, NSForegroundColorAttributeName] };
+        let attrs = NSDictionary::<NSString, AnyObject>::from_slices(&keys, &[font as &AnyObject, color as &AnyObject]);
+        // SAFETY: `attrs` contains valid `NSAttributedString` keys and AppKit values.
+        let styled = unsafe {
+            NSAttributedString::initWithString_attributes(
+                NSAttributedString::alloc(),
+                &NSString::from_str(text),
+                Some(&attrs),
+            )
+        };
+        self.setAttributedTitle(&styled);
     }
 
     fn show_message(&self, text: &str) {
@@ -637,8 +735,6 @@ enum Row {
     Field(&'static str, Retained<NSView>),
     /// Row whose control stretches with the window.
     Wide(&'static str, Retained<NSView>),
-    /// Row group heading.
-    Heading(&'static str),
     Note(Retained<NSView>),
     /// Row with a checkbox in place of the label.
     Check(Retained<NSView>, Retained<NSView>),
@@ -664,19 +760,18 @@ fn general_tab(mtm: MainThreadMarker, controller: &Controller) -> Retained<NSVie
     let upload_on = checkbox(mtm, "Upload to S3-compatible storage", current.upload, controller, sel!(toggleUpload:));
     let links_on =
         checkbox(mtm, "Follow kadro:// links from other apps", current.links_enabled, controller, sel!(toggleLinks:));
-    let mut rows = vec![
+    let main_rows = vec![
         Row::Field("Autostart", view(&login)),
         Row::Field("Menu bar", view(&hide_icon)),
         Row::Field("", view(&hide_hint)),
         Row::Field("Updates", inline(mtm, &[view(&updates_on), view(&check_now)])),
-        Row::Heading("Advanced"),
-        Row::Field("Upload", view(&upload_on)),
-        Row::Field("Links", view(&links_on)),
     ];
+    let mut advanced_rows = vec![Row::Field("Upload", view(&upload_on)), Row::Field("Links", view(&links_on))];
     if current.links_enabled {
-        rows.push(Row::Field("", inline(mtm, &radios(mtm, current.links, controller, sel!(changeLinkPolicy:)))));
+        advanced_rows
+            .push(Row::Field("", inline(mtm, &radios(mtm, current.links, controller, sel!(changeLinkPolicy:)))));
     }
-    grid(mtm, &rows)
+    sections(mtm, &[("", &main_rows), ("Advanced", &advanced_rows)])
 }
 
 /// What happens after a screenshot, what gets in the frame, and scrolling capture.
@@ -689,7 +784,9 @@ fn capture_tab(mtm: MainThreadMarker, controller: &Controller) -> Retained<NSVie
     let copy = checkbox(mtm, "Copy", current.copy_to_clipboard, controller, sel!(toggleDestination:));
     let save = checkbox(mtm, "Save", current.save_to_file, controller, sel!(toggleDestination:));
     let hiding = radios(mtm, current.preview_hiding, controller, sel!(changePreviewHiding:));
+    *controller.ivars().hide_preview.borrow_mut() = radio_buttons(&hiding);
     let confirmation = radios(mtm, current.confirmation, controller, sel!(changeConfirmation:));
+    *controller.ivars().confirm_without_preview.borrow_mut() = radio_buttons(&confirmation);
     let _ = controller.ivars().copy.set(copy.clone());
     let _ = controller.ivars().save.set(save.clone());
     controller.update_destinations();
@@ -705,7 +802,12 @@ fn capture_tab(mtm: MainThreadMarker, controller: &Controller) -> Retained<NSVie
         window_color.setTarget(Some(controller));
         window_color.setAction(Some(sel!(changeWindowColor:)));
     }
+    let _ = controller.ivars().window_color.set(window_color.clone());
     window_background.push(view(&window_color));
+
+    let window_background_row = NSStackView::stackViewWithViews(&NSArray::from_retained_slice(&window_background), mtm);
+    window_background_row.setSpacing(16.0);
+    window_background_row.setDetachesHiddenViews(false);
 
     let scroll_limit = radios(mtm, current.scroll_limit, controller, sel!(changeScrollLimit:));
     let scroll_speed = radios(mtm, current.scroll_speed, controller, sel!(changeScrollSpeed:));
@@ -716,24 +818,22 @@ fn capture_tab(mtm: MainThreadMarker, controller: &Controller) -> Retained<NSVie
         controller,
         sel!(toggleScrollReverse:),
     );
+    controller.update_capture_controls();
 
-    grid(
-        mtm,
-        &[
-            Row::Heading("After capture"),
-            Row::Field("Show", inline(mtm, &after_capture)),
-            Row::Field("Screenshot goes to", inline(mtm, &[view(&copy), view(&save)])),
-            Row::Field("Hide preview", inline(mtm, &hiding)),
-            Row::Field("Confirm without preview", inline(mtm, &confirmation)),
-            Row::Heading("Image"),
-            Row::Field("Cursor", inline(mtm, &cursor)),
-            Row::Field("Behind windows", inline(mtm, &window_background)),
-            Row::Heading("Scrolling capture"),
-            Row::Field("Capture up to", inline(mtm, &scroll_limit)),
-            Row::Field("Scroll speed", inline(mtm, &scroll_speed)),
-            Row::Field("", view(&scroll_reverse)),
-        ],
-    )
+    let after_rows = [
+        Row::Field("Show", inline(mtm, &after_capture)),
+        Row::Field("Screenshot goes to", inline(mtm, &[view(&copy), view(&save)])),
+        Row::Field("Hide preview", inline(mtm, &hiding)),
+        Row::Field("Confirm without preview", inline(mtm, &confirmation)),
+    ];
+    let image_rows =
+        [Row::Field("Cursor", inline(mtm, &cursor)), Row::Field("Behind windows", view(&window_background_row))];
+    let scroll_rows = [
+        Row::Field("Capture up to", inline(mtm, &scroll_limit)),
+        Row::Field("Scroll speed", inline(mtm, &scroll_speed)),
+        Row::Field("", view(&scroll_reverse)),
+    ];
+    sections(mtm, &[("After capture", &after_rows), ("Image", &image_rows), ("Scrolling capture", &scroll_rows)])
 }
 
 /// Where and how screenshots are saved, the library and text recognition.
@@ -762,8 +862,15 @@ fn saving_tab(mtm: MainThreadMarker, controller: &Controller) -> Retained<NSView
     file_name.widthAnchor().constraintGreaterThanOrEqualToConstant(FIELD_WIDTH).setActive(true);
     // The delegate is not retained by the field, the controller lives in CONTROLLER.
     unsafe { file_name.setDelegate(Some(ProtocolObject::from_ref(controller))) };
-    let tokens = label(mtm, "{date} {time} {mode} {app}");
+    let tokens = label(mtm, "Tokens: {date} {time} {mode} {app}");
+    tokens.setFont(Some(&assets::font(11.5)));
     tokens.setTextColor(Some(&NSColor::secondaryLabelColor()));
+    let preview = label(mtm, "");
+    preview.setFont(Some(&glass::tabular_font(11.5)));
+    preview.setTextColor(Some(&NSColor::secondaryLabelColor()));
+    preview.setLineBreakMode(NSLineBreakMode::ByTruncatingMiddle);
+    let _ = controller.ivars().file_name_preview.set(preview.clone());
+    controller.update_file_name_preview();
     let formats = radios(mtm, current.format, controller, sel!(changeFormat:));
     let downscale =
         checkbox(mtm, "Downscale to 1× when saving", current.downscale_retina, controller, sel!(toggleDownscale:));
@@ -771,6 +878,7 @@ fn saving_tab(mtm: MainThreadMarker, controller: &Controller) -> Retained<NSView
     let library_on =
         checkbox(mtm, "Keep a library of saved screenshots", current.library, controller, sel!(toggleLibrary:));
     let library_limit = radios(mtm, current.library_limit, controller, sel!(changeLibraryLimit:));
+    *controller.ivars().library_limit.borrow_mut() = radio_buttons(&library_limit);
     let clear_library = unsafe {
         NSButton::buttonWithTitle_target_action(
             ns_string!("Clear Library Data…"),
@@ -779,27 +887,27 @@ fn saving_tab(mtm: MainThreadMarker, controller: &Controller) -> Retained<NSView
             mtm,
         )
     };
+    let _ = controller.ivars().clear_library.set(clear_library.clone());
+    controller.update_saving_controls();
+
     let language = recognition_languages(mtm, current.recognition_language.as_deref(), controller);
     let single_line = checkbox(mtm, "Join lines into one", current.single_line, controller, sel!(toggleSingleLine:));
 
-    grid(
-        mtm,
-        &[
-            Row::Heading("Files"),
-            Row::Wide("Screenshots folder", view(&directory)),
-            Row::Wide("File name", view(&file_name)),
-            Row::Field("", view(&tokens)),
-            Row::Field("Format", inline(mtm, &formats)),
-            Row::Field("Retina screenshots", view(&downscale)),
-            Row::Heading("Library"),
-            Row::Field("", view(&library_on)),
-            Row::Field("Remember up to", inline(mtm, &library_limit)),
-            Row::Field("", view(&clear_library)),
-            Row::Heading("Text recognition"),
-            Row::Wide("Language", view(&language)),
-            Row::Field("", view(&single_line)),
-        ],
-    )
+    let files_rows = [
+        Row::Wide("Screenshots folder", view(&directory)),
+        Row::Wide("File name", view(&file_name)),
+        Row::Field("", view(&tokens)),
+        Row::Wide("", view(&preview)),
+        Row::Field("Format", inline(mtm, &formats)),
+        Row::Field("Retina screenshots", view(&downscale)),
+    ];
+    let library_rows = [
+        Row::Field("", view(&library_on)),
+        Row::Field("Remember up to", inline(mtm, &library_limit)),
+        Row::Field("", view(&clear_library)),
+    ];
+    let ocr_rows = [Row::Wide("Language", view(&language)), Row::Field("", view(&single_line))];
+    sections(mtm, &[("Files", &files_rows), ("Library", &library_rows), ("Text recognition", &ocr_rows)])
 }
 
 fn editor_tab(mtm: MainThreadMarker, controller: &Controller) -> Retained<NSView> {
@@ -815,23 +923,22 @@ fn editor_tab(mtm: MainThreadMarker, controller: &Controller) -> Retained<NSView
     );
     let scroll = checkbox(mtm, "Zoom with the scroll wheel", current.scroll_zoom, controller, sel!(toggleScrollZoom:));
     let scroll_hint = label(mtm, "Otherwise hold ⌘ while scrolling, or pinch.");
+    scroll_hint.setFont(Some(&assets::font(11.5)));
     scroll_hint.setTextColor(Some(&NSColor::secondaryLabelColor()));
-    grid(
-        mtm,
-        &[
-            Row::Field("Esc in the editor", inline(mtm, &esc)),
-            Row::Field("Open screenshots", inline(mtm, &zoom)),
-            Row::Field("Window", view(&on_top)),
-            Row::Field("Zoom", view(&scroll)),
-            Row::Field("", view(&scroll_hint)),
-        ],
-    )
+    let rows = [
+        Row::Field("Esc in the editor", inline(mtm, &esc)),
+        Row::Field("Open screenshots", inline(mtm, &zoom)),
+        Row::Field("Window", view(&on_top)),
+        Row::Field("Zoom", view(&scroll)),
+        Row::Field("", view(&scroll_hint)),
+    ];
+    sections(mtm, &[("", &rows)])
 }
 
 /// Upload storage: endpoint, bucket, keys, link style and the connection check.
 fn upload_tab(mtm: MainThreadMarker, controller: &Controller) -> Retained<NSView> {
     let current = upload::Storage::load();
-    let field = |value: &str, placeholder: &str, id: &str, secure: bool| {
+    let field = |value: &str, placeholder: &str, id: &str, secure: bool| -> Retained<NSTextField> {
         let field: Retained<NSTextField> = if secure {
             let secure: Retained<NSSecureTextField> =
                 unsafe { msg_send![NSSecureTextField::alloc(mtm), initWithFrame: NSRect::ZERO] };
@@ -846,7 +953,7 @@ fn upload_tab(mtm: MainThreadMarker, controller: &Controller) -> Retained<NSView
         field.widthAnchor().constraintGreaterThanOrEqualToConstant(FIELD_WIDTH * 1.5).setActive(true);
         // The delegate is not retained by the field, the controller lives in CONTROLLER.
         unsafe { field.setDelegate(Some(ProtocolObject::from_ref(controller))) };
-        view(&field)
+        field
     };
     let text = |key: &str| settings::string(key).unwrap_or_default();
     let endpoint = field(
@@ -863,12 +970,14 @@ fn upload_tab(mtm: MainThreadMarker, controller: &Controller) -> Retained<NSView
     let secret = field(&current.secret_key, "Stored in the Keychain", upload::SECRET_KEY, true);
     let links = radios(mtm, current.links, controller, sel!(changeLinkKind:));
     let expiry = radios(mtm, current.expiry, controller, sel!(changeLinkExpiry:));
+    *controller.ivars().link_expiry.borrow_mut() = radio_buttons(&expiry);
     let public_url = field(
         &text(settings::UPLOAD_PUBLIC_URL),
         "https://img.example.com, optional",
         settings::UPLOAD_PUBLIC_URL,
         false,
     );
+    let _ = controller.ivars().public_url.set(public_url.clone());
     let test = unsafe {
         NSButton::buttonWithTitle_target_action(
             ns_string!("Test Connection"),
@@ -877,29 +986,31 @@ fn upload_tab(mtm: MainThreadMarker, controller: &Controller) -> Retained<NSView
             mtm,
         )
     };
+    let _ = controller.ivars().test_button.set(test.clone());
     let status = label(mtm, "");
     status.setTextColor(Some(&NSColor::secondaryLabelColor()));
     status.setLineBreakMode(NSLineBreakMode::ByWordWrapping);
     status.setPreferredMaxLayoutWidth(FIELD_WIDTH);
     let _ = controller.ivars().test_status.set(status.clone());
-    grid(
-        mtm,
-        &[
-            Row::Heading("Storage"),
-            Row::Wide("Endpoint", endpoint),
-            Row::Wide("Region", region),
-            Row::Wide("Bucket", bucket),
-            Row::Wide("Path prefix", prefix),
-            Row::Heading("Keys"),
-            Row::Wide("Access key", access),
-            Row::Wide("Secret key", secret),
-            Row::Field("", inline(mtm, &[view(&test), view(&status)])),
-            Row::Heading("Links"),
-            Row::Field("Copy after upload", inline(mtm, &links)),
-            Row::Field("Temporary links last", inline(mtm, &expiry)),
-            Row::Wide("Public address", public_url),
-        ],
-    )
+    controller.update_upload_controls();
+
+    let storage_rows = [
+        Row::Wide("Endpoint", view(&endpoint)),
+        Row::Wide("Region", view(&region)),
+        Row::Wide("Bucket", view(&bucket)),
+        Row::Wide("Path prefix", view(&prefix)),
+    ];
+    let key_rows = [
+        Row::Wide("Access key", view(&access)),
+        Row::Wide("Secret key", view(&secret)),
+        Row::Field("", inline(mtm, &[view(&test), view(&status)])),
+    ];
+    let link_rows = [
+        Row::Field("Copy after upload", inline(mtm, &links)),
+        Row::Field("Temporary links last", inline(mtm, &expiry)),
+        Row::Wide("Public address", view(&public_url)),
+    ];
+    sections(mtm, &[("Storage", &storage_rows), ("Keys", &key_rows), ("Links", &link_rows)])
 }
 
 fn shortcuts_tab(mtm: MainThreadMarker, controller: &Controller) -> Retained<NSView> {
@@ -907,6 +1018,7 @@ fn shortcuts_tab(mtm: MainThreadMarker, controller: &Controller) -> Retained<NSV
         mtm,
         "Unchecked actions leave the menu and their shortcuts stop working.\nTo use ⇧⌘3 and ⇧⌘4, turn them off in Keyboard Shortcuts → Screenshots.",
     );
+    how.setTextColor(Some(&NSColor::secondaryLabelColor()));
     let open_settings = unsafe {
         NSButton::buttonWithTitle_target_action(
             ns_string!("Open Keyboard Settings"),
@@ -929,14 +1041,22 @@ fn shortcuts_tab(mtm: MainThreadMarker, controller: &Controller) -> Retained<NSV
         check.setTag(action.index() as isize);
         Row::Check(view(&check), view(&button))
     };
-    let group = |title, actions: &[Action]| {
+    let group_card = |title: &str, actions: &[Action]| -> Retained<NSView> {
         let shown = actions.iter().filter(|a| upload || **a != Action::UploadLast);
-        let rows: Vec<_> = std::iter::once(Row::Heading(title)).chain(shown.map(&shortcut)).collect();
-        table(mtm, &rows)
+        let rows: Vec<_> = shown.map(&shortcut).collect();
+        let grid = table(mtm, &rows, None);
+        let card = glass::card(mtm, &grid, 14.0);
+        let heading = label(mtm, title);
+        heading.setFont(Some(&assets::semibold_font(FONT_SIZE)));
+        let stack = NSStackView::stackViewWithViews(&NSArray::from_retained_slice(&[view(&heading), view(&card)]), mtm);
+        stack.setOrientation(NSUserInterfaceLayoutOrientation::Vertical);
+        stack.setAlignment(NSLayoutAttribute::Leading);
+        stack.setSpacing(6.0);
+        view(&stack)
     };
     // The first seven actions capture the screen, the rest work with finished screenshots.
     let (capture, screenshots) = Action::ALL.split_at(7);
-    let columns = side_by_side(mtm, &group("Capture", capture), &group("Screenshots", screenshots));
+    let columns = side_by_side(mtm, &group_card("Capture", capture), &group_card("Screenshots", screenshots));
     let rows = grid(
         mtm,
         &[Row::Note(view(&how)), Row::Note(view(&open_settings)), Row::Note(columns), Row::Note(view(&message))],
@@ -954,6 +1074,7 @@ fn about_tab(mtm: MainThreadMarker, controller: &Controller) -> Retained<NSView>
     let name = label(mtm, "Kadro");
     name.setFont(Some(&assets::semibold_font(22.0)));
     let version = label(mtm, &format!("Version {}", env!("CARGO_PKG_VERSION")));
+    version.setFont(Some(&glass::tabular_font(12.5)));
     version.setTextColor(Some(&NSColor::secondaryLabelColor()));
     let summary = label(mtm, "Capture, annotate, recognize and share screenshots from the menu bar.");
     let author = label(mtm, "Made by Binido");
@@ -1013,9 +1134,63 @@ fn about_tab(mtm: MainThreadMarker, controller: &Controller) -> Retained<NSView>
     container
 }
 
+/// Grouped section cards sharing one aligned label column across the tab.
+fn sections(mtm: MainThreadMarker, groups: &[(&str, &[Row])]) -> Retained<NSView> {
+    let shared_label_width = groups
+        .iter()
+        .flat_map(|(_, rows)| rows.iter())
+        .filter_map(|row| match row {
+            Row::Field(title, _) | Row::Wide(title, _) if !title.is_empty() => {
+                Some(label(mtm, title).fittingSize().width)
+            }
+            _ => None,
+        })
+        .fold(0.0_f64, f64::max);
+    let label_width = (shared_label_width > 0.0).then_some(shared_label_width);
+
+    let stack = NSStackView::new(mtm);
+    stack.setOrientation(NSUserInterfaceLayoutOrientation::Vertical);
+    stack.setAlignment(NSLayoutAttribute::Leading);
+    stack.setSpacing(14.0);
+    for (title, rows) in groups {
+        let grid = table(mtm, rows, label_width);
+        let card = glass::card(mtm, &grid, 14.0);
+        if title.is_empty() {
+            stack.addArrangedSubview(&card);
+            card.widthAnchor().constraintEqualToAnchor(&stack.widthAnchor()).setActive(true);
+        } else {
+            let heading = label(mtm, title);
+            heading.setFont(Some(&assets::semibold_font(FONT_SIZE)));
+            let block =
+                NSStackView::stackViewWithViews(&NSArray::from_retained_slice(&[view(&heading), view(&card)]), mtm);
+            block.setOrientation(NSUserInterfaceLayoutOrientation::Vertical);
+            block.setAlignment(NSLayoutAttribute::Leading);
+            block.setSpacing(6.0);
+            stack.addArrangedSubview(&block);
+            block.widthAnchor().constraintEqualToAnchor(&stack.widthAnchor()).setActive(true);
+            card.widthAnchor().constraintEqualToAnchor(&block.widthAnchor()).setActive(true);
+        }
+    }
+    let size = stack.fittingSize();
+    let container = NSView::initWithFrame(
+        NSView::alloc(mtm),
+        NSRect::new(NSPoint::ZERO, NSSize::new(size.width + 2.0 * MARGIN, size.height + 2.0 * MARGIN)),
+    );
+    stack.setTranslatesAutoresizingMaskIntoConstraints(false);
+    container.addSubview(&stack);
+    stack.leadingAnchor().constraintEqualToAnchor_constant(&container.leadingAnchor(), MARGIN).setActive(true);
+    stack.trailingAnchor().constraintEqualToAnchor_constant(&container.trailingAnchor(), -MARGIN).setActive(true);
+    stack.topAnchor().constraintEqualToAnchor_constant(&container.topAnchor(), MARGIN).setActive(true);
+    container
+        .bottomAnchor()
+        .constraintGreaterThanOrEqualToAnchor_constant(&stack.bottomAnchor(), MARGIN)
+        .setActive(true);
+    container
+}
+
 /// Settings table with padding to the window edges.
 fn grid(mtm: MainThreadMarker, rows: &[Row]) -> Retained<NSView> {
-    let grid = table(mtm, rows);
+    let grid = table(mtm, rows, None);
     let size = grid.fittingSize();
     let container = NSView::initWithFrame(
         NSView::alloc(mtm),
@@ -1034,9 +1209,9 @@ fn grid(mtm: MainThreadMarker, rows: &[Row]) -> Retained<NSView> {
     container
 }
 
-/// Two tables side by side, aligned to the top.
-fn side_by_side(mtm: MainThreadMarker, left: &NSGridView, right: &NSGridView) -> Retained<NSView> {
-    const GAP: f64 = 40.0;
+/// Two views side by side, aligned to the top.
+fn side_by_side(mtm: MainThreadMarker, left: &NSView, right: &NSView) -> Retained<NSView> {
+    const GAP: f64 = 16.0;
     let (l, r) = (left.fittingSize(), right.fittingSize());
     let size = NSSize::new(l.width + GAP + r.width, l.height.max(r.height));
     // Frames are set by hand. In a stack the short table stretches to the height of the long one and spreads its rows.
@@ -1051,8 +1226,8 @@ fn side_by_side(mtm: MainThreadMarker, left: &NSGridView, right: &NSGridView) ->
 }
 
 /// Right-aligned labels for controls, headings and full-width notes.
-fn table(mtm: MainThreadMarker, rows: &[Row]) -> Retained<NSGridView> {
-    let mut label_width: f64 = 0.0;
+fn table(mtm: MainThreadMarker, rows: &[Row], fixed_label_width: Option<f64>) -> Retained<NSGridView> {
+    let mut label_width: f64 = fixed_label_width.unwrap_or(0.0);
     let cells: Vec<_> = rows
         .iter()
         .map(|row| {
@@ -1062,11 +1237,6 @@ fn table(mtm: MainThreadMarker, rows: &[Row]) -> Retained<NSGridView> {
                     let title = label(mtm, title);
                     label_width = label_width.max(title.fittingSize().width);
                     [view(&title), control.clone()]
-                }
-                Row::Heading(title) => {
-                    let heading = label(mtm, title);
-                    heading.setFont(Some(&assets::semibold_font(FONT_SIZE)));
-                    [view(&heading), empty]
                 }
                 Row::Note(note) => [note.clone(), empty],
                 Row::Check(check, control) => {
@@ -1083,7 +1253,7 @@ fn table(mtm: MainThreadMarker, rows: &[Row]) -> Retained<NSGridView> {
     if label_width > 0.0 {
         grid.columnAtIndex(0).setWidth(label_width);
     }
-    grid.setRowSpacing(12.0);
+    grid.setRowSpacing(10.0);
     grid.setColumnSpacing(12.0);
     grid.setYPlacement(NSGridCellPlacement::Center);
     grid.columnAtIndex(0).setXPlacement(NSGridCellPlacement::Trailing);
@@ -1098,16 +1268,17 @@ fn table(mtm: MainThreadMarker, rows: &[Row]) -> Retained<NSGridView> {
                 grid.cellAtColumnIndex_rowIndex(1, index as isize).setXPlacement(NSGridCellPlacement::Fill);
                 continue;
             }
-            Row::Heading(_) | Row::Note(_) => {}
+            Row::Note(_) => {}
         }
         grid.mergeCellsInHorizontalRange_verticalRange(NSRange::new(0, 2), NSRange::new(index, 1));
         grid.cellAtColumnIndex_rowIndex(0, index as isize).setXPlacement(NSGridCellPlacement::Leading);
-        if let (Row::Heading(_), 1..) = (row, index) {
-            grid.rowAtIndex(index as isize).setTopPadding(10.0);
-        }
     }
 
     grid
+}
+
+fn radio_buttons(views: &[Retained<NSView>]) -> Vec<Retained<NSButton>> {
+    views.iter().filter_map(|v| v.clone().downcast::<NSButton>().ok()).collect()
 }
 
 /// Controls in one row, like Copy and Save.

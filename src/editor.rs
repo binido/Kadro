@@ -14,22 +14,25 @@ use objc2::runtime::{AnyObject, ProtocolObject, Sel};
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAffineTransformNSAppKitAdditions, NSAlert, NSAlertFirstButtonReturn, NSApplication, NSAutoresizingMaskOptions,
-    NSBackingStoreType, NSBeep, NSBezelStyle, NSBezierPath, NSButton, NSButtonType, NSClipView, NSColor, NSColorSpace,
-    NSColorWell, NSColorWellStyle, NSCompositingOperation, NSControlStateValueOff, NSControlStateValueOn,
-    NSControlTextEditingDelegate, NSCursor, NSEvent, NSEventModifierFlags, NSEventType, NSFloatingWindowLevel,
-    NSGraphicsContext, NSGridCellPlacement, NSGridView, NSImage, NSImageScaling, NSImageView, NSModalResponseOK,
+    NSBackingStoreType, NSBeep, NSBezelStyle, NSBezierPath, NSBox, NSBoxType, NSButton, NSButtonType,
+    NSCellImagePosition, NSClipView, NSColor, NSColorSpace, NSColorWell, NSColorWellStyle, NSCompositingOperation,
+    NSControlStateValueOff, NSControlStateValueOn, NSControlTextEditingDelegate, NSCursor, NSEvent,
+    NSEventModifierFlags, NSEventType, NSFloatingWindowLevel, NSGraphicsContext, NSGridCellPlacement, NSGridView,
+    NSImage, NSImageScaling, NSImageView, NSMenu, NSMenuDelegate, NSMenuItem, NSMenuToolbarItem, NSModalResponseOK,
     NSNormalWindowLevel, NSOpenPanel, NSPasteboard, NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardTypeTIFF,
     NSPopUpButton, NSPopover, NSPopoverBehavior, NSPrintOperation, NSRectFill, NSRectFillUsingOperation, NSResponder,
-    NSSavePanel, NSScreen, NSScrollView, NSSlider, NSStackView, NSStackViewGravity, NSTextField, NSTextFieldDelegate,
-    NSToolbar, NSToolbarDelegate, NSToolbarDisplayMode, NSToolbarFlexibleSpaceItemIdentifier, NSToolbarItem,
-    NSToolbarSpaceItemIdentifier, NSTrackingArea, NSTrackingAreaOptions, NSUserInterfaceLayoutOrientation, NSView,
-    NSViewController, NSWindow, NSWindowDelegate, NSWindowStyleMask, NSWindowToolbarStyle,
+    NSSavePanel, NSScreen, NSScrollView, NSScrollViewDidEndLiveMagnifyNotification, NSSlider, NSStackView,
+    NSStackViewGravity, NSTextAlignment, NSTextField, NSTextFieldDelegate, NSTitlePosition, NSToolbar,
+    NSToolbarDelegate, NSToolbarDisplayMode, NSToolbarFlexibleSpaceItemIdentifier, NSToolbarItem,
+    NSToolbarItemValidation, NSToolbarSpaceItemIdentifier, NSTrackingArea, NSTrackingAreaOptions,
+    NSUserInterfaceLayoutOrientation, NSView, NSViewController, NSWindow, NSWindowDelegate, NSWindowStyleMask,
+    NSWindowToolbarStyle,
 };
 use objc2_core_foundation::CFRetained;
 use objc2_core_graphics::CGImage;
 use objc2_foundation::{
-    NSAffineTransform, NSArray, NSCopying, NSEdgeInsets, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect,
-    NSSize, NSString, NSTimer, ns_string,
+    NSAffineTransform, NSArray, NSCopying, NSEdgeInsets, NSNotification, NSNotificationCenter, NSObject,
+    NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSTimer, ns_string,
 };
 use objc2_uniform_type_identifiers::UTType;
 
@@ -39,16 +42,19 @@ use crate::capture::Shot;
 use crate::document::{self, Doc, History, PixelRect, State, present};
 use crate::paint::{self, Mode};
 use crate::settings::{DefaultZoom, EscAction, Settings};
-use crate::{assets, keys, measure, output, overlay, pin, preview, recognize, upload};
+use crate::{assets, glass, keys, measure, output, overlay, pin, preview, recognize, upload};
 
 const ZOOM_STEP: f64 = 1.25;
 const MIN_ZOOM: f64 = 0.05;
 const MAX_ZOOM: f64 = 32.0;
 /// On open the window takes at most this share of the screen.
 const MAX_SCREEN_SHARE: f64 = 0.85;
-const MIN_WINDOW: NSSize = NSSize::new(640.0, 540.0);
-const PALETTE_WIDTH: f64 = 44.0;
-const PALETTE_BUTTON: f64 = 28.0;
+const MIN_WINDOW: NSSize = NSSize::new(720.0, 560.0);
+const DOCK_BUTTON: f64 = 28.0;
+const DOCK_PAD: f64 = 6.0;
+const DOCK_WIDTH: f64 = DOCK_BUTTON + 2.0 * DOCK_PAD;
+const DOCK_INSET: f64 = 12.0;
+const DOCK_CLEARANCE: f64 = DOCK_WIDTH + 2.0 * DOCK_INSET;
 /// How many screen points the mouse can miss an annotation by.
 const HIT_TOLERANCE: f64 = 6.0;
 
@@ -64,64 +70,112 @@ thread_local! {
     static ADD_TARGET: RefCell<Option<Weak<Editor>>> = const { RefCell::new(None) };
 }
 
-/// Toolbar button: identifier, label, icon and action.
+/// Toolbar button: identifier, label, tooltip, icon, action and whether it is the primary CTA.
 struct Button {
     id: &'static str,
     label: &'static str,
+    tooltip: &'static str,
     icon: &'static [u8],
     action: Sel,
+    prominent: bool,
 }
 
-fn buttons() -> [Button; 18] {
+fn buttons() -> [Button; 9] {
     [
-        Button { id: "undo", label: "Undo", icon: assets::UNDO, action: sel!(undoEdit:) },
-        Button { id: "redo", label: "Redo", icon: assets::REDO, action: sel!(redoEdit:) },
-        Button { id: "crop", label: "Crop", icon: assets::CROP, action: sel!(toggleCrop:) },
-        Button { id: "uncrop", label: "Uncrop", icon: assets::EXPAND, action: sel!(uncrop:) },
-        Button { id: "resize", label: "Resize", icon: assets::SCALING, action: sel!(resize:) },
-        Button { id: "rasterize", label: "Rasterize", icon: assets::LAYERS, action: sel!(rasterize:) },
-        Button { id: "addCapture", label: "Add Capture", icon: assets::IMAGE_PLUS, action: sel!(addCapture:) },
-        Button { id: "backdrop", label: "Backdrop", icon: assets::WALLPAPER, action: sel!(showBackdrop:) },
-        Button { id: "recognize", label: "Recognize Text", icon: assets::SCAN_TEXT, action: sel!(recognizeText:) },
-        Button { id: "zoomOut", label: "Zoom Out", icon: assets::ZOOM_OUT, action: sel!(zoomOut:) },
-        Button { id: "zoomFit", label: "Fit", icon: assets::MAXIMIZE, action: sel!(zoomToFit:) },
-        Button { id: "zoomIn", label: "Zoom In", icon: assets::ZOOM_IN, action: sel!(zoomIn:) },
-        Button { id: "copy", label: "Copy", icon: assets::COPY, action: sel!(copyImage:) },
-        Button { id: "save", label: "Save", icon: assets::SAVE, action: sel!(saveImage:) },
-        Button { id: "saveAs", label: "Save As", icon: assets::FOLDER_OPEN, action: sel!(saveImageAs:) },
-        Button { id: "upload", label: "Upload", icon: assets::CLOUD_UPLOAD, action: sel!(uploadImage:) },
-        Button { id: "exportGif", label: "Export GIF", icon: assets::FILM, action: sel!(exportGif:) },
-        Button { id: "print", label: "Print", icon: assets::PRINTER, action: sel!(printImage:) },
+        Button {
+            id: "undo",
+            label: "Undo",
+            tooltip: "Undo (⌘Z)",
+            icon: assets::UNDO,
+            action: sel!(undoEdit:),
+            prominent: false,
+        },
+        Button {
+            id: "redo",
+            label: "Redo",
+            tooltip: "Redo (⇧⌘Z)",
+            icon: assets::REDO,
+            action: sel!(redoEdit:),
+            prominent: false,
+        },
+        Button {
+            id: "crop",
+            label: "Crop",
+            tooltip: "Crop (C)",
+            icon: assets::CROP,
+            action: sel!(toggleCrop:),
+            prominent: false,
+        },
+        Button {
+            id: "resize",
+            label: "Resize",
+            tooltip: "Resize",
+            icon: assets::SCALING,
+            action: sel!(resize:),
+            prominent: false,
+        },
+        Button {
+            id: "backdrop",
+            label: "Backdrop",
+            tooltip: "Backdrop",
+            icon: assets::WALLPAPER,
+            action: sel!(showBackdrop:),
+            prominent: false,
+        },
+        Button {
+            id: "addCapture",
+            label: "Add Capture",
+            tooltip: "Add Capture",
+            icon: assets::IMAGE_PLUS,
+            action: sel!(addCapture:),
+            prominent: false,
+        },
+        Button {
+            id: "recognize",
+            label: "Recognize Text",
+            tooltip: "Recognize Text",
+            icon: assets::SCAN_TEXT,
+            action: sel!(recognizeText:),
+            prominent: false,
+        },
+        Button {
+            id: "save",
+            label: "Save",
+            tooltip: "Save (⌘S)",
+            icon: assets::SAVE,
+            action: sel!(saveImage:),
+            prominent: false,
+        },
+        Button {
+            id: "copy",
+            label: "Copy",
+            tooltip: "Copy (⌘C)",
+            icon: assets::COPY,
+            action: sel!(copyImage:),
+            prominent: true,
+        },
     ]
 }
 
-/// Button order, an empty string separates groups.
-const TOOLBAR_LAYOUT: [&str; 25] = [
+/// Default toolbar layout: "" is a group space, "flex" pushes export actions to the right.
+/// "style" is inserted next to "size" only when the active tool or selection has styles.
+const TOOLBAR_LAYOUT: [&str; 16] = [
     "undo",
     "redo",
     "",
     "crop",
-    "uncrop",
     "resize",
+    "backdrop",
     "",
     "color",
     "size",
-    "style",
-    "rasterize",
+    "",
     "addCapture",
-    "backdrop",
     "recognize",
-    "",
-    "zoomOut",
-    "zoomFit",
-    "zoomIn",
-    "",
-    "copy",
+    "flex",
+    "more",
     "save",
-    "saveAs",
-    "upload",
-    "exportGif",
-    "print",
+    "copy",
 ];
 
 /// What the mouse does on the canvas.
@@ -174,13 +228,27 @@ struct BackdropControls {
     enabled: Retained<NSButton>,
     kind: Retained<NSPopUpButton>,
     color: Retained<NSColorWell>,
+    randomize: Retained<NSButton>,
+    reverse: Retained<NSButton>,
     padding: Retained<NSSlider>,
+    padding_value: Retained<NSTextField>,
     shadow: Retained<NSSlider>,
+    shadow_value: Retained<NSTextField>,
     radius: Retained<NSSlider>,
+    radius_value: Retained<NSTextField>,
     outer_radius: Retained<NSSlider>,
+    outer_radius_value: Retained<NSTextField>,
     inset: Retained<NSSlider>,
+    inset_value: Retained<NSTextField>,
     aspect: Retained<NSPopUpButton>,
     auto_crop: Retained<NSButton>,
+}
+
+/// Floating Liquid Glass crop action bar.
+struct CropHud {
+    surface: Retained<NSView>,
+    info: Retained<NSTextField>,
+    apply: Retained<NSButton>,
 }
 
 struct EditorIvars {
@@ -215,7 +283,11 @@ struct EditorIvars {
     canvas: OnceCell<Retained<Canvas>>,
     image_view: OnceCell<Retained<NSImageView>>,
     marks: OnceCell<Retained<Marks>>,
-    palette: OnceCell<Vec<Retained<NSButton>>>,
+    dock: OnceCell<Retained<NSView>>,
+    palette: OnceCell<Vec<Retained<ToolButton>>>,
+    zoom_pill: OnceCell<Retained<NSView>>,
+    zoom_label: OnceCell<Retained<NSButton>>,
+    crop_hud: OnceCell<CropHud>,
     color_well: OnceCell<Retained<NSColorWell>>,
     size_popup: OnceCell<Retained<NSPopUpButton>>,
     style_popup: OnceCell<Retained<NSPopUpButton>>,
@@ -243,6 +315,26 @@ define_class!(
         #[unsafe(method(toggleCrop:))]
         fn toggle_crop(&self, _sender: Option<&AnyObject>) {
             self.canvas().set_cropping(!self.canvas().ivars().cropping.get());
+        }
+
+        #[unsafe(method(applyCrop:))]
+        fn apply_crop(&self, _sender: Option<&AnyObject>) {
+            self.canvas().commit_crop();
+        }
+
+        #[unsafe(method(cancelCrop:))]
+        fn cancel_crop(&self, _sender: Option<&AnyObject>) {
+            self.canvas().set_cropping(false);
+        }
+
+        #[unsafe(method(zoomActual:))]
+        fn zoom_actual_action(&self, _sender: Option<&AnyObject>) {
+            self.zoom_actual();
+        }
+
+        #[unsafe(method(magnificationEnded:))]
+        fn magnification_ended(&self, _notification: &NSNotification) {
+            self.sync_zoom();
         }
 
         #[unsafe(method(uncrop:))]
@@ -375,8 +467,15 @@ define_class!(
     unsafe impl NSObjectProtocol for Editor {}
 
     unsafe impl NSWindowDelegate for Editor {
+        #[unsafe(method(windowDidResize:))]
+        fn window_did_resize(&self, _notification: &NSNotification) {
+            self.layout_chrome();
+        }
+
         #[unsafe(method(windowWillClose:))]
         fn window_will_close(&self, _notification: &NSNotification) {
+            // SAFETY: removing `self` from the default notification center before teardown is always valid.
+            unsafe { NSNotificationCenter::defaultCenter().removeObserver(self) };
             let closed = EDITORS.with_borrow_mut(|editors| {
                 let index = editors.iter().position(|e| std::ptr::from_ref::<Editor>(e) == std::ptr::from_ref(self))?;
                 Some(editors.remove(index))
@@ -404,12 +503,41 @@ define_class!(
 
         #[unsafe(method_id(toolbarDefaultItemIdentifiers:))]
         fn default_items(&self, _toolbar: &NSToolbar) -> Retained<NSArray<NSString>> {
-            toolbar_identifiers()
+            toolbar_identifiers(false)
         }
 
         #[unsafe(method_id(toolbarAllowedItemIdentifiers:))]
         fn allowed_items(&self, _toolbar: &NSToolbar) -> Retained<NSArray<NSString>> {
-            toolbar_identifiers()
+            toolbar_identifiers(true)
+        }
+    }
+
+    unsafe impl NSToolbarItemValidation for Editor {
+        #[unsafe(method(validateToolbarItem:))]
+        fn validate_toolbar_item(&self, item: &NSToolbarItem) -> bool {
+            match item.itemIdentifier().to_string().as_str() {
+                "undo" => self.ivars().history.borrow().can_undo(),
+                "redo" => self.ivars().history.borrow().can_redo(),
+                _ => true,
+            }
+        }
+    }
+
+    unsafe impl NSMenuDelegate for Editor {
+        #[unsafe(method(menuNeedsUpdate:))]
+        fn menu_needs_update(&self, menu: &NSMenu) {
+            let (width, height) = self.original_size();
+            let doc = self.doc();
+            let cropped = doc.state.is_cropped(width, height);
+            let has_annotations = !doc.annotations.is_empty();
+            for item in menu.itemArray() {
+                let enabled = match item.tag() {
+                    1 => cropped,
+                    2 | 3 => has_annotations,
+                    _ => true,
+                };
+                item.setEnabled(enabled);
+            }
         }
     }
 
@@ -437,20 +565,20 @@ define_class!(
     unsafe impl NSTextFieldDelegate for Editor {}
 );
 
-fn toolbar_identifiers() -> Retained<NSArray<NSString>> {
+fn toolbar_identifiers(include_style: bool) -> Retained<NSArray<NSString>> {
     // SAFETY: system constants are immutable strings that live for the whole process.
     let (space, flexible) = unsafe { (NSToolbarSpaceItemIdentifier, NSToolbarFlexibleSpaceItemIdentifier) };
     let mut ids = Vec::new();
-    let upload = crate::settings::upload_enabled();
-    for id in TOOLBAR_LAYOUT.into_iter().filter(|id| upload || *id != "upload") {
-        if id.is_empty() {
-            // A flexible space shrinks to zero in a narrow window, so a fixed one sits next to it. Otherwise groups stick together.
-            ids.extend([space.copy(), flexible.copy()]);
-        } else {
-            ids.push(NSString::from_str(id));
+    for id in TOOLBAR_LAYOUT {
+        match id {
+            "" => ids.push(space.copy()),
+            "flex" => ids.push(flexible.copy()),
+            _ => ids.push(NSString::from_str(id)),
+        }
+        if include_style && id == "size" {
+            ids.push(NSString::from_str("style"));
         }
     }
-    ids.push(flexible.copy());
     NSArray::from_retained_slice(&ids)
 }
 
@@ -470,9 +598,19 @@ fn color_of(color: &NSColor) -> Option<Color> {
 
 impl Editor {
     fn toolbar_item_for(&self, identifier: &NSString) -> Option<Retained<NSToolbarItem>> {
+        let id = identifier.to_string();
+        if id == "more" {
+            let item = NSMenuToolbarItem::initWithItemIdentifier(NSMenuToolbarItem::alloc(self.mtm()), identifier);
+            item.setLabel(ns_string!("More"));
+            item.setToolTip(Some(ns_string!("More Actions")));
+            item.setImage(assets::icon(assets::ELLIPSIS, 17.0).as_deref());
+            item.setShowsIndicator(false);
+            item.setMenu(&self.more_menu());
+            return Some(item.into_super());
+        }
         let item = NSToolbarItem::initWithItemIdentifier(NSToolbarItem::alloc(self.mtm()), identifier);
         let ivars = self.ivars();
-        let control: Option<(&str, Retained<NSView>)> = match identifier.to_string().as_str() {
+        let control: Option<(&str, Retained<NSView>)> = match id.as_str() {
             "color" => ivars.color_well.get().map(|c| ("Color", view(c))),
             "size" => ivars.size_popup.get().map(|c| ("Size", view(c))),
             "style" => ivars.style_popup.get().map(|c| ("Style", view(c))),
@@ -487,15 +625,57 @@ impl Editor {
             item.setView(Some(&padded));
             return Some(item);
         }
-        let button = buttons().into_iter().find(|b| identifier.to_string() == b.id)?;
+        let button = buttons().into_iter().find(|b| id == b.id)?;
         item.setLabel(&NSString::from_str(button.label));
-        item.setToolTip(Some(&NSString::from_str(button.label)));
-        item.setImage(assets::icon(button.icon, 18.0).as_deref());
+        item.setToolTip(Some(&NSString::from_str(button.tooltip)));
+        item.setImage(assets::icon(button.icon, 17.0).as_deref());
+        if button.prominent {
+            glass::set_prominent(&item);
+        }
         unsafe {
             item.setTarget(Some(self));
             item.setAction(Some(button.action));
         }
         Some(item)
+    }
+
+    fn more_menu(&self) -> Retained<NSMenu> {
+        let mtm = self.mtm();
+        let menu = NSMenu::new(mtm);
+        menu.setAutoenablesItems(false);
+        menu.setDelegate(Some(ProtocolObject::from_ref(self)));
+        let add = |title: &str, action: Sel, icon: &[u8], tag: isize, key: &str, mods: NSEventModifierFlags| {
+            let item = unsafe {
+                menu.addItemWithTitle_action_keyEquivalent(
+                    &NSString::from_str(title),
+                    Some(action),
+                    &NSString::from_str(key),
+                )
+            };
+            unsafe { item.setTarget(Some(self)) };
+            item.setImage(assets::icon(icon, 15.0).as_deref());
+            item.setTag(tag);
+            if !key.is_empty() {
+                item.setKeyEquivalentModifierMask(mods);
+            }
+        };
+        add("Uncrop", sel!(uncrop:), assets::EXPAND, 1, "", NSEventModifierFlags::empty());
+        add("Rasterize Annotations", sel!(rasterize:), assets::LAYERS, 2, "", NSEventModifierFlags::empty());
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+        add(
+            "Save As…",
+            sel!(saveImageAs:),
+            assets::FOLDER_OPEN,
+            0,
+            "s",
+            NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
+        );
+        if crate::settings::upload_enabled() {
+            add("Upload", sel!(uploadImage:), assets::CLOUD_UPLOAD, 0, "", NSEventModifierFlags::empty());
+        }
+        add("Export GIF…", sel!(exportGif:), assets::FILM, 3, "", NSEventModifierFlags::empty());
+        add("Print…", sel!(printImage:), assets::PRINTER, 0, "p", NSEventModifierFlags::Command);
+        menu
     }
 
     fn canvas(&self) -> &Canvas {
@@ -622,6 +802,9 @@ impl Editor {
         self.canvas().setFrameSize(size);
         self.window().setSubtitle(&NSString::from_str(&format!("{} × {}", layout.width, layout.height)));
         self.redraw_marks();
+        if let Some(toolbar) = self.window().toolbar() {
+            toolbar.validateVisibleItems();
+        }
         if refit || resized {
             self.fit();
         }
@@ -633,6 +816,41 @@ impl Editor {
         }
     }
 
+    /// Positions the floating Liquid Glass dock, zoom pill, crop HUD and scroll insets.
+    fn layout_chrome(&self) {
+        let Some(window) = self.ivars().window.get() else { return };
+        let Some(root) = window.contentView() else { return };
+        let bounds = root.bounds();
+        let safe = window.contentLayoutRect();
+        let top_inset = (bounds.size.height - safe.size.height).max(0.0);
+
+        if let Some(scroll) = self.ivars().scroll.get() {
+            scroll.setContentInsets(NSEdgeInsets {
+                top: top_inset + 12.0,
+                left: DOCK_CLEARANCE,
+                bottom: 50.0,
+                right: 16.0,
+            });
+        }
+        if let Some(dock) = self.ivars().dock.get() {
+            let size = dock.frame().size;
+            let y = safe.origin.y + ((safe.size.height - size.height) / 2.0).max(8.0);
+            dock.setFrameOrigin(NSPoint::new(DOCK_INSET, y));
+        }
+        if let Some(zoom) = self.ivars().zoom_pill.get() {
+            let size = zoom.frame().size;
+            zoom.setFrameOrigin(NSPoint::new(bounds.size.width - size.width - 14.0, 14.0));
+        }
+        if let Some(hud) = self.ivars().crop_hud.get() {
+            let size = hud.surface.frame().size;
+            let right_limit =
+                self.ivars().zoom_pill.get().map_or(bounds.size.width - 14.0, |z| z.frame().origin.x - 10.0);
+            let ideal_x = DOCK_CLEARANCE + (bounds.size.width - DOCK_CLEARANCE - size.width) / 2.0;
+            let x = ideal_x.min(right_limit - size.width).max(DOCK_CLEARANCE);
+            hud.surface.setFrameOrigin(NSPoint::new(x, 14.0));
+        }
+    }
+
     /// Size in points at which zoom 1 is one screenshot pixel per screen pixel.
     fn points(&self, width: f64, height: f64) -> NSSize {
         let backing = self.ivars().window.get().map_or(2.0, |w| w.backingScaleFactor());
@@ -641,6 +859,7 @@ impl Editor {
 
     fn fit(&self) {
         self.scroll().magnifyToFitRect(self.canvas().bounds());
+        self.sync_zoom();
     }
 
     fn zoom_by(&self, factor: f64) {
@@ -653,6 +872,7 @@ impl Editor {
 
     fn zoom_to(&self, magnification: f64, center: NSPoint) {
         self.scroll().setMagnification_centeredAtPoint(magnification.clamp(MIN_ZOOM, MAX_ZOOM), center);
+        self.sync_zoom();
     }
 
     fn zoom_actual(&self) {
@@ -662,12 +882,45 @@ impl Editor {
         );
     }
 
+    fn sync_zoom(&self) {
+        if let Some(label) = self.ivars().zoom_label.get() {
+            let percent = (self.scroll().magnification() * 100.0).round().max(1.0);
+            label.setTitle(&NSString::from_str(&format!("{percent:.0}%")));
+        }
+    }
+
+    /// Updates the floating Crop HUD visibility, live selection dimensions and Apply button state.
+    fn sync_crop_hud(&self, cropping: bool, selection: Option<NSRect>) {
+        let Some(hud) = self.ivars().crop_hud.get() else { return };
+        if cropping {
+            if let Some(sel) = selection.filter(|s| s.size.width >= 2.0 && s.size.height >= 2.0) {
+                let size = self.canvas().frame().size;
+                let layout = self.ivars().layout.get();
+                let factor = layout.width / size.width.max(1.0);
+                let w = (sel.size.width * factor).round().max(1.0);
+                let h = (sel.size.height * factor).round().max(1.0);
+                hud.info.setStringValue(&NSString::from_str(&format!("{w:.0} × {h:.0} px")));
+                hud.apply.setEnabled(true);
+            } else {
+                hud.info.setStringValue(ns_string!("Drag to crop"));
+                hud.apply.setEnabled(false);
+            }
+            glass::set_visible(&hud.surface, true, 0.14, 0.10);
+        } else {
+            glass::set_visible(&hud.surface, false, 0.14, 0.10);
+        }
+    }
+
     /// 100% if the screenshot fits the window, otherwise fit to window.
     fn initial_zoom(&self) {
         let fits = {
-            let content = self.scroll().contentSize();
+            let scroll = self.scroll();
+            let insets = scroll.contentInsets();
+            let content = scroll.contentSize();
+            let avail_w = (content.width - insets.left - insets.right).max(1.0);
+            let avail_h = (content.height - insets.top - insets.bottom).max(1.0);
             let size = self.canvas().frame().size;
-            size.width <= content.width && size.height <= content.height
+            size.width <= avail_w && size.height <= avail_h
         };
         match Settings::load().default_zoom {
             DefaultZoom::Actual if fits => self.zoom_actual(),
@@ -698,7 +951,7 @@ impl Editor {
         self.ivars().pointer.set(pointer);
         if let Some(palette) = self.ivars().palette.get() {
             for (button, (entry, ..)) in palette.iter().zip(PALETTE) {
-                button.setState(if entry == pointer { NSControlStateValueOn } else { NSControlStateValueOff });
+                button.set_active(entry == pointer);
             }
         }
         if pointer != Pointer::Pick {
@@ -754,6 +1007,23 @@ impl Editor {
             if !styles.is_empty() {
                 popup.selectItemAtIndex(style.min(styles.len() - 1) as isize);
             }
+            self.sync_style_toolbar_item(!styles.is_empty());
+        }
+    }
+
+    /// Shows or hides the contextual Style toolbar item so tools without styles never show a blank dropdown.
+    fn sync_style_toolbar_item(&self, visible: bool) {
+        let Some(toolbar) = self.ivars().window.get().and_then(|w| w.toolbar()) else { return };
+        let items = toolbar.items();
+        let existing = items.iter().position(|item| item.itemIdentifier().to_string() == "style");
+        match (visible, existing) {
+            (true, None) => {
+                if let Some(size_idx) = items.iter().position(|item| item.itemIdentifier().to_string() == "size") {
+                    toolbar.insertItemWithItemIdentifier_atIndex(ns_string!("style"), (size_idx + 1) as isize);
+                }
+            }
+            (false, Some(index)) => toolbar.removeItemAtIndex(index as isize),
+            _ => {}
         }
     }
 
@@ -1018,8 +1288,21 @@ impl Editor {
                 NSSlider::sliderWithValue_minValue_maxValue_target_action(0.0, 0.0, max, Some(target), changed, mtm)
             };
             slider.setContinuous(true);
-            slider.widthAnchor().constraintEqualToConstant(180.0).setActive(true);
+            slider.widthAnchor().constraintEqualToConstant(164.0).setActive(true);
             slider
+        };
+        let value_label = || {
+            let field = NSTextField::labelWithString(ns_string!("0 pt"), mtm);
+            field.setFont(Some(&glass::tabular_font(12.0)));
+            field.setTextColor(Some(&NSColor::secondaryLabelColor()));
+            field.setAlignment(NSTextAlignment::Right);
+            field.widthAnchor().constraintEqualToConstant(42.0).setActive(true);
+            field
+        };
+        let slider_row = |s: &NSSlider, v: &NSTextField| {
+            let stack = NSStackView::stackViewWithViews(&NSArray::from_retained_slice(&[view(s), view(v)]), mtm);
+            stack.setSpacing(8.0);
+            view(&stack)
         };
         let checkbox = |title: &str| unsafe {
             NSButton::checkboxWithTitle_target_action(&NSString::from_str(title), Some(target), changed, mtm)
@@ -1027,25 +1310,37 @@ impl Editor {
         let button = |title: &str, action: Sel| unsafe {
             NSButton::buttonWithTitle_target_action(&NSString::from_str(title), Some(target), Some(action), mtm)
         };
-        let kind = popup(mtm, self, 120.0, &backdrop::KINDS, sel!(backdropChanged:));
+        let kind = popup(mtm, self, 112.0, &backdrop::KINDS, sel!(backdropChanged:));
         let aspects: Vec<_> = backdrop::ASPECTS.iter().map(|(title, _)| *title).collect();
-        let aspect = popup(mtm, self, 120.0, &aspects, sel!(backdropChanged:));
+        let aspect = popup(mtm, self, 112.0, &aspects, sel!(backdropChanged:));
         let color =
-            NSColorWell::initWithFrame(NSColorWell::alloc(mtm), NSRect::new(NSPoint::ZERO, NSSize::new(38.0, 24.0)));
+            NSColorWell::initWithFrame(NSColorWell::alloc(mtm), NSRect::new(NSPoint::ZERO, NSSize::new(36.0, 24.0)));
         color.setColorWellStyle(NSColorWellStyle::Minimal);
+        color.setHidden(true);
         unsafe {
             color.setTarget(Some(target));
             color.setAction(changed);
         }
+        let randomize = button("Randomize", sel!(randomizeBackdrop:));
+        let reverse = button("Reverse", sel!(reverseBackdrop:));
+        let enabled = checkbox("Show backdrop");
+        enabled.setFont(Some(&assets::semibold_font(13.0)));
         let controls = BackdropControls {
-            enabled: checkbox("Show backdrop"),
+            enabled,
             kind,
             color,
+            randomize,
+            reverse,
             padding: slider(160.0),
+            padding_value: value_label(),
             shadow: slider(1.0),
+            shadow_value: value_label(),
             radius: slider(40.0),
+            radius_value: value_label(),
             outer_radius: slider(40.0),
+            outer_radius_value: value_label(),
             inset: slider(80.0),
+            inset_value: value_label(),
             aspect,
             auto_crop: checkbox("Trim plain edges"),
         };
@@ -1053,30 +1348,45 @@ impl Editor {
             &NSArray::from_retained_slice(&[
                 view(&controls.kind),
                 view(&controls.color),
-                view(&button("Randomize", sel!(randomizeBackdrop:))),
-                view(&button("Reverse", sel!(reverseBackdrop:))),
+                view(&controls.randomize),
+                view(&controls.reverse),
             ]),
             mtm,
         );
+        fill_row.setSpacing(6.0);
+        let separator = NSBox::new(mtm);
+        separator.setBoxType(NSBoxType::Separator);
         let label = |text: &str| view(&NSTextField::labelWithString(&NSString::from_str(text), mtm));
         let empty = || view(&NSView::new(mtm));
         let rows = [
-            [empty(), view(&controls.enabled)],
+            [view(&controls.enabled), empty()],
+            [view(&separator), empty()],
             [label("Background"), view(&fill_row)],
-            [label("Padding"), view(&controls.padding)],
-            [label("Shadow"), view(&controls.shadow)],
-            [label("Corners"), view(&controls.radius)],
-            [label("Outer corners"), view(&controls.outer_radius)],
-            [label("Inset"), view(&controls.inset)],
+            [label("Padding"), slider_row(&controls.padding, &controls.padding_value)],
+            [label("Shadow"), slider_row(&controls.shadow, &controls.shadow_value)],
+            [label("Corners"), slider_row(&controls.radius, &controls.radius_value)],
+            [label("Outer corners"), slider_row(&controls.outer_radius, &controls.outer_radius_value)],
+            [label("Inset"), slider_row(&controls.inset, &controls.inset_value)],
             [label("Aspect ratio"), view(&controls.aspect)],
             [empty(), view(&controls.auto_crop)],
         ];
         let rows: Vec<_> = rows.iter().map(|row| NSArray::from_retained_slice(row)).collect();
         let grid = NSGridView::gridViewWithViews(&NSArray::from_retained_slice(&rows), mtm);
         grid.setRowSpacing(10.0);
-        grid.setColumnSpacing(10.0);
+        grid.setColumnSpacing(12.0);
         grid.setYPlacement(NSGridCellPlacement::Center);
         grid.columnAtIndex(0).setXPlacement(NSGridCellPlacement::Trailing);
+        // Header toggle and hairline separator span both columns.
+        grid.mergeCellsInHorizontalRange_verticalRange(
+            objc2_foundation::NSRange::new(0, 2),
+            objc2_foundation::NSRange::new(0, 1),
+        );
+        grid.cellAtColumnIndex_rowIndex(0, 0).setXPlacement(NSGridCellPlacement::Leading);
+        grid.mergeCellsInHorizontalRange_verticalRange(
+            objc2_foundation::NSRange::new(0, 2),
+            objc2_foundation::NSRange::new(1, 1),
+        );
+        grid.cellAtColumnIndex_rowIndex(0, 1).setXPlacement(NSGridCellPlacement::Fill);
         grid.setFrameSize(grid.fittingSize());
         let container = NSView::initWithFrame(
             NSView::alloc(mtm),
@@ -1102,15 +1412,24 @@ impl Editor {
         let on = |flag: bool| if flag { NSControlStateValueOn } else { NSControlStateValueOff };
         controls.enabled.setState(on(current.is_some()));
         controls.kind.selectItemAtIndex(backdrop.fill.kind() as isize);
+        let is_solid = matches!(backdrop.fill, Fill::Solid(_));
+        let has_variants = matches!(backdrop.fill, Fill::Linear(..) | Fill::Mesh(_));
         if let Fill::Solid(c) = backdrop.fill {
             controls.color.setColor(&NSColor::colorWithSRGBRed_green_blue_alpha(c.red, c.green, c.blue, 1.0));
         }
-        controls.color.setEnabled(backdrop.fill.kind() == Fill::Solid(Color::RED).kind());
+        controls.color.setHidden(!is_solid);
+        controls.randomize.setHidden(!has_variants);
+        controls.reverse.setHidden(!has_variants);
         controls.padding.setDoubleValue(backdrop.padding);
+        controls.padding_value.setStringValue(&NSString::from_str(&format!("{:.0} pt", backdrop.padding)));
         controls.shadow.setDoubleValue(backdrop.shadow);
+        controls.shadow_value.setStringValue(&NSString::from_str(&format!("{:.0}%", backdrop.shadow * 100.0)));
         controls.radius.setDoubleValue(backdrop.radius);
+        controls.radius_value.setStringValue(&NSString::from_str(&format!("{:.0} pt", backdrop.radius)));
         controls.outer_radius.setDoubleValue(backdrop.outer_radius);
+        controls.outer_radius_value.setStringValue(&NSString::from_str(&format!("{:.0} pt", backdrop.outer_radius)));
         controls.inset.setDoubleValue(backdrop.inset);
+        controls.inset_value.setStringValue(&NSString::from_str(&format!("{:.0} pt", backdrop.inset)));
         controls.aspect.selectItemAtIndex(backdrop.aspect as isize);
         controls.auto_crop.setState(on(backdrop.auto_crop));
     }
@@ -1229,6 +1548,17 @@ impl Editor {
     fn draw_marks(&self, size: NSSize) {
         let history = self.ivars().history.borrow();
         let doc = history.current();
+        // Subtle crisp outline so dark screenshots on dark stage (or white on light) never blend into the canvas.
+        if doc.backdrop.is_none() {
+            let line = 1.0 / self.scroll().magnification().max(0.25);
+            let frame = NSBezierPath::bezierPathWithRect(NSRect::new(
+                NSPoint::new(line / 2.0, line / 2.0),
+                NSSize::new((size.width - line).max(0.0), (size.height - line).max(0.0)),
+            ));
+            frame.setLineWidth(line);
+            NSColor::separatorColor().setStroke();
+            frame.stroke();
+        }
         let (crop, state) = (doc.state.crop, doc.state);
         let layout = self.ivars().layout.get();
         // Layer points, backdrop canvas pixels, screenshot pixels and base pixels.
@@ -1275,6 +1605,9 @@ impl Editor {
 
     fn copy(&self) {
         output::copy_in_background(self.rendered(), self.ivars().scale);
+        if let Some(screen) = self.window().screen() {
+            preview::popup_on(self.mtm(), "Copied to clipboard", &screen);
+        }
     }
 
     fn save(&self) {
@@ -1318,7 +1651,8 @@ impl Editor {
         let state = doc.state;
         let field = |value: f64| {
             let field = NSTextField::textFieldWithString(&NSString::from_str(&format!("{value}")), mtm);
-            field.setFrameSize(NSSize::new(80.0, 22.0));
+            field.setFont(Some(&glass::tabular_font(13.0)));
+            field.setFrameSize(NSSize::new(84.0, 22.0));
             unsafe { field.setDelegate(Some(ProtocolObject::from_ref(self))) };
             field
         };
@@ -1338,6 +1672,7 @@ impl Editor {
         alert.setAccessoryView(Some(&row));
         alert.addButtonWithTitle(ns_string!("Resize"));
         alert.addButtonWithTitle(ns_string!("Cancel"));
+        alert.window().setInitialFirstResponder(Some(&width));
         let response = alert.runModal();
         self.ivars().size_fields.borrow_mut().take();
         if response == NSAlertFirstButtonReturn {
@@ -1505,6 +1840,7 @@ define_class!(
             if self.ivars().cropping.get() {
                 self.ivars().start.set(Some(self.point(event)));
                 self.ivars().selection.set(None);
+                self.sync_crop_hud();
                 self.redraw_overlay();
             } else if let Some(editor) = self.ivars().editor.load() {
                 editor.press(editor.to_base(self.point(event)), event.clickCount());
@@ -1539,6 +1875,7 @@ define_class!(
                 NSSize::new((start.x - end.x).abs(), (start.y - end.y).abs()),
             );
             self.ivars().selection.set(Some(rect));
+            self.sync_crop_hud();
             self.redraw_overlay();
         }
 
@@ -1562,10 +1899,7 @@ define_class!(
                 keys::ESCAPE if self.ivars().cropping.get() => self.set_cropping(false),
                 keys::ESCAPE => editor.escape(),
                 keys::RETURN | keys::ENTER if self.ivars().cropping.get() => {
-                    if let Some(selection) = self.ivars().selection.get().filter(|s| s.size.width >= 1.0 && s.size.height >= 1.0) {
-                        self.set_cropping(false);
-                        editor.crop_to(selection);
-                    }
+                    self.commit_crop();
                 }
                 keys::DELETE | keys::FORWARD_DELETE if editor.delete_selected() => {}
                 keys::C if plain => self.set_cropping(!self.ivars().cropping.get()),
@@ -1615,7 +1949,23 @@ impl Canvas {
         self.ivars().cropping.set(cropping);
         self.ivars().start.set(None);
         self.ivars().selection.set(None);
+        self.sync_crop_hud();
         self.redraw_overlay();
+    }
+
+    fn commit_crop(&self) {
+        if let Some(selection) = self.ivars().selection.get().filter(|s| s.size.width >= 2.0 && s.size.height >= 2.0)
+            && let Some(editor) = self.ivars().editor.load()
+        {
+            self.set_cropping(false);
+            editor.crop_to(selection);
+        }
+    }
+
+    fn sync_crop_hud(&self) {
+        if let Some(editor) = self.ivars().editor.load() {
+            editor.sync_crop_hud(self.ivars().cropping.get(), self.ivars().selection.get());
+        }
     }
 
     fn redraw_overlay(&self) {
@@ -1643,15 +1993,53 @@ define_class!(
             if !canvas.ivars().cropping.get() {
                 return;
             }
-            NSColor::colorWithWhite_alpha(0.0, 0.45).setFill();
+            NSColor::colorWithWhite_alpha(0.0, 0.48).setFill();
             NSRectFill(self.bounds());
             if let Some(selection) = canvas.ivars().selection.get() {
+                let unit = 1.0 / canvas.magnification().max(0.25);
                 NSRectFillUsingOperation(selection, NSCompositingOperation::Clear);
+
+                // Rule-of-thirds guides for framing precision.
+                if selection.size.width > 36.0 * unit && selection.size.height > 36.0 * unit {
+                    let thirds = NSBezierPath::bezierPath();
+                    for step in [1.0 / 3.0, 2.0 / 3.0] {
+                        let x = selection.origin.x + selection.size.width * step;
+                        thirds.moveToPoint(NSPoint::new(x, selection.origin.y));
+                        thirds.lineToPoint(NSPoint::new(x, selection.origin.y + selection.size.height));
+                        let y = selection.origin.y + selection.size.height * step;
+                        thirds.moveToPoint(NSPoint::new(selection.origin.x, y));
+                        thirds.lineToPoint(NSPoint::new(selection.origin.x + selection.size.width, y));
+                    }
+                    thirds.setLineWidth(unit);
+                    NSColor::colorWithWhite_alpha(1.0, 0.32).setStroke();
+                    thirds.stroke();
+                }
+
                 NSColor::whiteColor().setStroke();
                 let border = NSBezierPath::bezierPathWithRect(selection);
-                // One screen pixel frame at any zoom.
-                border.setLineWidth(1.0 / canvas.magnification());
+                border.setLineWidth(unit);
                 border.stroke();
+
+                // Crisp corner L-brackets matching macOS Preview & Photos.
+                let arm = (12.0 * unit).min(selection.size.width / 3.0).min(selection.size.height / 3.0);
+                if arm > 2.0 * unit {
+                    let corners = NSBezierPath::bezierPath();
+                    let (x0, y0) = (selection.origin.x, selection.origin.y);
+                    let (x1, y1) = (x0 + selection.size.width, y0 + selection.size.height);
+                    for (cx, cy, dx, dy) in [
+                        (x0, y0, arm, arm),
+                        (x1, y0, -arm, arm),
+                        (x0, y1, arm, -arm),
+                        (x1, y1, -arm, -arm),
+                    ] {
+                        corners.moveToPoint(NSPoint::new(cx + dx, cy));
+                        corners.lineToPoint(NSPoint::new(cx, cy));
+                        corners.lineToPoint(NSPoint::new(cx, cy + dy));
+                    }
+                    corners.setLineWidth(2.5 * unit);
+                    NSColor::whiteColor().setStroke();
+                    corners.stroke();
+                }
             }
         }
 
@@ -1694,7 +2082,7 @@ define_class!(
 );
 
 define_class!(
-    /// Scroll view that keeps the canvas centered when it is smaller than the window.
+    /// Scroll view clip view that keeps the canvas centered inside the safe area around floating chrome.
     #[unsafe(super(NSClipView, NSView, NSResponder, NSObject))]
     #[thread_kind = MainThreadOnly]
     struct CenteringClipView;
@@ -1705,11 +2093,14 @@ define_class!(
             let mut bounds: NSRect = unsafe { msg_send![super(self), constrainBoundsRect: proposed] };
             if let Some(document) = self.documentView() {
                 let frame = document.frame();
-                if frame.size.width < bounds.size.width {
-                    bounds.origin.x = (frame.size.width - bounds.size.width) / 2.0;
+                let insets = self.contentInsets();
+                let visible_w = (bounds.size.width - insets.left - insets.right).max(0.0);
+                let visible_h = (bounds.size.height - insets.top - insets.bottom).max(0.0);
+                if frame.size.width < visible_w {
+                    bounds.origin.x = (frame.size.width - visible_w) / 2.0 - insets.left;
                 }
-                if frame.size.height < bounds.size.height {
-                    bounds.origin.y = (frame.size.height - bounds.size.height) / 2.0;
+                if frame.size.height < visible_h {
+                    bounds.origin.y = (frame.size.height - visible_h) / 2.0 - insets.bottom;
                 }
             }
             bounds
@@ -1717,38 +2108,208 @@ define_class!(
     }
 );
 
-/// Tool column to the left of the canvas.
-fn palette(mtm: MainThreadMarker, editor: &Editor, height: f64) -> (Retained<NSStackView>, Vec<Retained<NSButton>>) {
+struct ToolButtonIvars {
+    hovered: Cell<bool>,
+}
+
+define_class!(
+    /// Rounded icon button inside the floating Liquid Glass tool dock.
+    #[unsafe(super(NSButton, objc2_app_kit::NSControl, NSView, NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = ToolButtonIvars]
+    struct ToolButton;
+
+    impl ToolButton {
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, dirty: NSRect) {
+            let inset = NSRect::new(
+                NSPoint::new(1.0, 1.0),
+                NSSize::new(self.bounds().size.width - 2.0, self.bounds().size.height - 2.0),
+            );
+            let pill = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(inset, 8.0, 8.0);
+            if self.state() == NSControlStateValueOn {
+                NSColor::controlAccentColor().setFill();
+                pill.fill();
+            } else if self.ivars().hovered.get() {
+                NSColor::labelColor().colorWithAlphaComponent(0.09).setFill();
+                pill.fill();
+            }
+            unsafe { msg_send![super(self), drawRect: dirty] }
+        }
+
+        #[unsafe(method(mouseEntered:))]
+        fn mouse_entered(&self, _event: &NSEvent) {
+            self.ivars().hovered.set(true);
+            NSView::setNeedsDisplay(self, true);
+        }
+
+        #[unsafe(method(mouseExited:))]
+        fn mouse_exited(&self, _event: &NSEvent) {
+            self.ivars().hovered.set(false);
+            NSView::setNeedsDisplay(self, true);
+        }
+    }
+);
+
+impl ToolButton {
+    fn new(
+        mtm: MainThreadMarker,
+        image: &NSImage,
+        editor: &Editor,
+        index: usize,
+        tip: &str,
+        active: bool,
+    ) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(ToolButtonIvars { hovered: Cell::new(false) });
+        let button: Retained<Self> = unsafe {
+            msg_send![super(this), initWithFrame: NSRect::new(NSPoint::ZERO, NSSize::new(DOCK_BUTTON, DOCK_BUTTON))]
+        };
+        button.setTitle(ns_string!(""));
+        button.setImagePosition(NSCellImagePosition::ImageOnly);
+        button.setImageScaling(NSImageScaling::ScaleNone);
+        button.setImage(Some(image));
+        button.setButtonType(NSButtonType::PushOnPushOff);
+        button.setBordered(false);
+        unsafe {
+            button.setTarget(Some(editor));
+            button.setAction(Some(sel!(chooseTool:)));
+        }
+        button.widthAnchor().constraintEqualToConstant(DOCK_BUTTON).setActive(true);
+        button.heightAnchor().constraintEqualToConstant(DOCK_BUTTON).setActive(true);
+        button.setTag(index as isize);
+        let name = tip.split(" (").next().unwrap_or(tip);
+        glass::describe(&button, name, tip);
+        button.set_active(active);
+
+        let tracking = unsafe {
+            NSTrackingArea::initWithRect_options_owner_userInfo(
+                NSTrackingArea::alloc(),
+                NSRect::ZERO,
+                NSTrackingAreaOptions::MouseEnteredAndExited
+                    | NSTrackingAreaOptions::ActiveInKeyWindow
+                    | NSTrackingAreaOptions::InVisibleRect,
+                Some(&button),
+                None,
+            )
+        };
+        button.addTrackingArea(&tracking);
+        button
+    }
+
+    fn set_active(&self, active: bool) {
+        self.setState(if active { NSControlStateValueOn } else { NSControlStateValueOff });
+        let tint = if active { NSColor::whiteColor() } else { NSColor::labelColor() };
+        self.setContentTintColor(Some(&tint));
+        NSView::setNeedsDisplay(self, true);
+    }
+}
+
+/// Floating Liquid Glass tool dock grouped into selection, drawing, redaction and inspect tools.
+fn dock(mtm: MainThreadMarker, editor: &Editor) -> (Retained<NSView>, Vec<Retained<ToolButton>>) {
     let buttons: Vec<_> = PALETTE
         .iter()
         .enumerate()
         .filter_map(|(index, (pointer, tip, icon, _))| {
-            let image = assets::icon(icon, 16.0)?;
-            let button =
-                unsafe { NSButton::buttonWithImage_target_action(&image, Some(editor), Some(sel!(chooseTool:)), mtm) };
-            button.setButtonType(NSButtonType::PushOnPushOff);
-            // Toolbar has a fixed frame height smaller than the icon. FlexiblePush stretches the frame to the button size.
-            button.setBezelStyle(NSBezelStyle::FlexiblePush);
-            button.widthAnchor().constraintEqualToConstant(PALETTE_BUTTON).setActive(true);
-            button.heightAnchor().constraintEqualToConstant(PALETTE_BUTTON).setActive(true);
-            button.setTag(index as isize);
-            button.setToolTip(Some(&NSString::from_str(tip)));
-            button.setState(if *pointer == Pointer::Select { NSControlStateValueOn } else { NSControlStateValueOff });
-            Some(button)
+            let image = assets::icon(icon, 15.0)?;
+            Some(ToolButton::new(mtm, &image, editor, index, tip, *pointer == Pointer::Select))
         })
         .collect();
-    let stack = NSStackView::initWithFrame(
-        NSStackView::alloc(mtm),
-        NSRect::new(NSPoint::ZERO, NSSize::new(PALETTE_WIDTH, height)),
-    );
+    let stack = NSStackView::new(mtm);
     stack.setOrientation(NSUserInterfaceLayoutOrientation::Vertical);
-    stack.setSpacing(4.0);
-    stack.setEdgeInsets(NSEdgeInsets { top: 8.0, left: 0.0, bottom: 8.0, right: 0.0 });
-    for button in &buttons {
+    stack.setSpacing(2.0);
+    stack.setEdgeInsets(NSEdgeInsets { top: DOCK_PAD, left: DOCK_PAD, bottom: DOCK_PAD, right: DOCK_PAD });
+    // Group boundaries: Select | Drawing & Text | Redact & Focus | Measure & Color.
+    for (index, button) in buttons.iter().enumerate() {
         stack.addView_inGravity(button, NSStackViewGravity::Top);
+        if matches!(index, 0 | 8 | 12) {
+            let divider = NSBox::new(mtm);
+            divider.setBoxType(NSBoxType::Custom);
+            divider.setTitlePosition(NSTitlePosition::NoTitle);
+            divider.setBorderWidth(0.0);
+            divider.setFillColor(&NSColor::separatorColor());
+            divider.widthAnchor().constraintEqualToConstant(20.0).setActive(true);
+            divider.heightAnchor().constraintEqualToConstant(1.0).setActive(true);
+            stack.setCustomSpacing_afterView(4.0, button);
+            stack.addView_inGravity(&divider, NSStackViewGravity::Top);
+            stack.setCustomSpacing_afterView(4.0, &divider);
+        }
     }
-    stack.setAutoresizingMask(NSAutoresizingMaskOptions::ViewHeightSizable);
-    (stack, buttons)
+    let size = stack.fittingSize();
+    let frame = NSRect::new(NSPoint::new(DOCK_INSET, DOCK_INSET), NSSize::new(DOCK_WIDTH.max(size.width), size.height));
+    let surface = glass::surface(mtm, frame, 18.0, true, false, &stack);
+    (surface, buttons)
+}
+
+/// Floating Liquid Glass zoom pill in the bottom-right corner of the canvas.
+fn zoom_pill(mtm: MainThreadMarker, editor: &Editor) -> (Retained<NSView>, Retained<NSButton>) {
+    let icon_button = |svg: &[u8], action: Sel, name: &str, tip: &str| {
+        let image = assets::icon(svg, 14.0).unwrap_or_default();
+        let button = unsafe { NSButton::buttonWithImage_target_action(&image, Some(editor), Some(action), mtm) };
+        button.setBordered(false);
+        button.setContentTintColor(Some(&NSColor::labelColor()));
+        button.widthAnchor().constraintEqualToConstant(26.0).setActive(true);
+        button.heightAnchor().constraintEqualToConstant(26.0).setActive(true);
+        glass::describe(&button, name, tip);
+        button
+    };
+    let out_btn = icon_button(assets::ZOOM_OUT, sel!(zoomOut:), "Zoom Out", "Zoom Out (⌘−)");
+    let label = unsafe {
+        NSButton::buttonWithTitle_target_action(ns_string!("100%"), Some(editor), Some(sel!(zoomActual:)), mtm)
+    };
+    label.setBordered(false);
+    label.setFont(Some(&glass::medium_tabular_font(12.0)));
+    label.setContentTintColor(Some(&NSColor::labelColor()));
+    label.widthAnchor().constraintEqualToConstant(46.0).setActive(true);
+    label.heightAnchor().constraintEqualToConstant(26.0).setActive(true);
+    glass::describe(&label, "Zoom Level", "Actual Size (⌘0)");
+    let in_btn = icon_button(assets::ZOOM_IN, sel!(zoomIn:), "Zoom In", "Zoom In (⌘+)");
+    let fit_btn = icon_button(assets::MAXIMIZE, sel!(zoomToFit:), "Fit to Window", "Fit to Window (⌘9)");
+
+    let row = NSStackView::stackViewWithViews(
+        &NSArray::from_retained_slice(&[view(&out_btn), view(&label), view(&in_btn), view(&fit_btn)]),
+        mtm,
+    );
+    row.setSpacing(2.0);
+    row.setEdgeInsets(NSEdgeInsets { top: 2.0, left: 6.0, bottom: 2.0, right: 6.0 });
+    let size = row.fittingSize();
+    let frame = NSRect::new(NSPoint::ZERO, size);
+    let surface = glass::surface(mtm, frame, size.height / 2.0, true, false, &row);
+    (surface, label)
+}
+
+/// Floating Liquid Glass crop action bar shown at bottom-center while Crop mode is active.
+fn crop_hud(mtm: MainThreadMarker, editor: &Editor) -> CropHud {
+    let info = NSTextField::labelWithString(ns_string!("Drag to crop"), mtm);
+    info.setFont(Some(&glass::tabular_font(12.0)));
+    info.setTextColor(Some(&NSColor::labelColor()));
+    info.widthAnchor().constraintGreaterThanOrEqualToConstant(108.0).setActive(true);
+
+    let cancel = unsafe {
+        NSButton::buttonWithTitle_target_action(ns_string!("Cancel"), Some(editor), Some(sel!(cancelCrop:)), mtm)
+    };
+    cancel.setBezelStyle(NSBezelStyle::Push);
+    cancel.setToolTip(Some(ns_string!("Cancel Crop (Esc)")));
+
+    let apply = unsafe {
+        NSButton::buttonWithTitle_target_action(ns_string!("Apply"), Some(editor), Some(sel!(applyCrop:)), mtm)
+    };
+    apply.setBezelStyle(NSBezelStyle::Push);
+    glass::set_primary_button(&apply);
+    apply.setToolTip(Some(ns_string!("Apply Crop (↵)")));
+    apply.setEnabled(false);
+
+    let row = NSStackView::stackViewWithViews(
+        &NSArray::from_retained_slice(&[view(&info), view(&cancel), view(&apply)]),
+        mtm,
+    );
+    row.setSpacing(10.0);
+    row.setEdgeInsets(NSEdgeInsets { top: 6.0, left: 14.0, bottom: 6.0, right: 10.0 });
+    let size = row.fittingSize();
+    let frame = NSRect::new(NSPoint::ZERO, size);
+    let surface = glass::surface(mtm, frame, size.height / 2.0, true, false, &row);
+    surface.setAlphaValue(0.0);
+    surface.setHidden(true);
+    CropHud { surface, info, apply }
 }
 
 fn popup(mtm: MainThreadMarker, editor: &Editor, width: f64, titles: &[&str], action: Sel) -> Retained<NSPopUpButton> {
@@ -1798,7 +2359,11 @@ pub fn open(mtm: MainThreadMarker, image: CFRetained<CGImage>, scale: f64, shot:
         canvas: OnceCell::new(),
         image_view: OnceCell::new(),
         marks: OnceCell::new(),
+        dock: OnceCell::new(),
         palette: OnceCell::new(),
+        zoom_pill: OnceCell::new(),
+        zoom_label: OnceCell::new(),
+        crop_hud: OnceCell::new(),
         color_well: OnceCell::new(),
         size_popup: OnceCell::new(),
         style_popup: OnceCell::new(),
@@ -1812,8 +2377,8 @@ pub fn open(mtm: MainThreadMarker, image: CFRetained<CGImage>, scale: f64, shot:
     let visible = screen.as_ref().map_or(NSRect::new(NSPoint::ZERO, NSSize::new(1440.0, 900.0)), |s| s.visibleFrame());
     let natural = NSSize::new(width / backing, height / backing);
     let content = NSSize::new(
-        (natural.width + PALETTE_WIDTH).min(visible.size.width * MAX_SCREEN_SHARE).max(MIN_WINDOW.width),
-        natural.height.min(visible.size.height * MAX_SCREEN_SHARE).max(MIN_WINDOW.height),
+        (natural.width + DOCK_CLEARANCE + 32.0).min(visible.size.width * MAX_SCREEN_SHARE).max(MIN_WINDOW.width),
+        (natural.height + 110.0).min(visible.size.height * MAX_SCREEN_SHARE).max(MIN_WINDOW.height),
     );
 
     let window: Retained<NSWindow> = unsafe {
@@ -1823,7 +2388,8 @@ pub fn open(mtm: MainThreadMarker, image: CFRetained<CGImage>, scale: f64, shot:
             styleMask: NSWindowStyleMask::Titled
                 | NSWindowStyleMask::Closable
                 | NSWindowStyleMask::Miniaturizable
-                | NSWindowStyleMask::Resizable,
+                | NSWindowStyleMask::Resizable
+                | NSWindowStyleMask::FullSizeContentView,
             backing: NSBackingStoreType::Buffered,
             defer: false,
         ]
@@ -1837,18 +2403,23 @@ pub fn open(mtm: MainThreadMarker, image: CFRetained<CGImage>, scale: f64, shot:
 
     // The toolbar delegate needs the style controls, so they are created before it.
     let color_well =
-        NSColorWell::initWithFrame(NSColorWell::alloc(mtm), NSRect::new(NSPoint::ZERO, NSSize::new(38.0, 24.0)));
+        NSColorWell::initWithFrame(NSColorWell::alloc(mtm), NSRect::new(NSPoint::ZERO, NSSize::new(34.0, 24.0)));
     color_well.setColorWellStyle(NSColorWellStyle::Minimal);
-    color_well.widthAnchor().constraintEqualToConstant(38.0).setActive(true);
+    color_well.widthAnchor().constraintEqualToConstant(34.0).setActive(true);
     color_well.heightAnchor().constraintEqualToConstant(24.0).setActive(true);
+    glass::describe(&color_well, "Color", "Annotation Color");
     unsafe {
         color_well.setTarget(Some(&*editor));
         color_well.setAction(Some(sel!(colorChanged:)));
     }
     let _ = editor.ivars().color_well.set(color_well);
     let sizes: Vec<_> = Size::ALL.iter().map(|s| s.title()).collect();
-    let _ = editor.ivars().size_popup.set(popup(mtm, &editor, 64.0, &sizes, sel!(sizeChanged:)));
-    let _ = editor.ivars().style_popup.set(popup(mtm, &editor, 140.0, &[], sel!(styleChanged:)));
+    let size_popup = popup(mtm, &editor, 56.0, &sizes, sel!(sizeChanged:));
+    glass::describe(&size_popup, "Size", "Annotation Size");
+    let _ = editor.ivars().size_popup.set(size_popup);
+    let style_popup = popup(mtm, &editor, 118.0, &[], sel!(styleChanged:));
+    glass::describe(&style_popup, "Style", "Tool Style");
+    let _ = editor.ivars().style_popup.set(style_popup);
     editor.sync_controls();
 
     let toolbar = NSToolbar::initWithIdentifier(NSToolbar::alloc(mtm), ns_string!("KadroEditor"));
@@ -1857,14 +2428,9 @@ pub fn open(mtm: MainThreadMarker, image: CFRetained<CGImage>, scale: f64, shot:
     window.setToolbar(Some(&toolbar));
     window.setToolbarStyle(NSWindowToolbarStyle::Unified);
 
+    // Canvas fills the whole window so it glides smoothly beneath the Liquid Glass toolbar and floating chrome.
     let root = NSView::initWithFrame(NSView::alloc(mtm), NSRect::new(NSPoint::ZERO, content));
-    let (palette, palette_buttons) = palette(mtm, &editor, content.height);
-    root.addSubview(&palette);
-    let _ = editor.ivars().palette.set(palette_buttons);
-
-    let scroll_frame =
-        NSRect::new(NSPoint::new(PALETTE_WIDTH, 0.0), NSSize::new(content.width - PALETTE_WIDTH, content.height));
-    let scroll = NSScrollView::initWithFrame(NSScrollView::alloc(mtm), scroll_frame);
+    let scroll = NSScrollView::initWithFrame(NSScrollView::alloc(mtm), NSRect::new(NSPoint::ZERO, content));
     let clip: Retained<CenteringClipView> =
         unsafe { msg_send![CenteringClipView::alloc(mtm), initWithFrame: NSRect::ZERO] };
     scroll.setContentView(&clip);
@@ -1873,7 +2439,8 @@ pub fn open(mtm: MainThreadMarker, image: CFRetained<CGImage>, scale: f64, shot:
     scroll.setAllowsMagnification(true);
     scroll.setMinMagnification(MIN_ZOOM);
     scroll.setMaxMagnification(MAX_ZOOM);
-    scroll.setBackgroundColor(&NSColor::windowBackgroundColor());
+    scroll.setAutomaticallyAdjustsContentInsets(false);
+    scroll.setBackgroundColor(&NSColor::underPageBackgroundColor());
     scroll.setAutoresizingMask(
         NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
     );
@@ -1925,18 +2492,44 @@ pub fn open(mtm: MainThreadMarker, image: CFRetained<CGImage>, scale: f64, shot:
     let _ = canvas.ivars().overlay.set(overlay);
     scroll.setDocumentView(Some(&canvas));
     root.addSubview(&scroll);
+
+    // Floating Liquid Glass controls live on a separate layer above the canvas.
+    let (dock_view, palette_buttons) = dock(mtm, &editor);
+    root.addSubview(&dock_view);
+    let (zoom_view, zoom_label) = zoom_pill(mtm, &editor);
+    root.addSubview(&zoom_view);
+    let hud = crop_hud(mtm, &editor);
+    root.addSubview(&hud.surface);
+
     window.setContentView(Some(&root));
     window.makeFirstResponder(Some(&canvas));
+
+    // SAFETY: `editor` removes itself as observer in `windowWillClose:` before deallocation.
+    unsafe {
+        NSNotificationCenter::defaultCenter().addObserver_selector_name_object(
+            &editor,
+            sel!(magnificationEnded:),
+            Some(NSScrollViewDidEndLiveMagnifyNotification),
+            Some(&scroll),
+        );
+    }
 
     let _ = editor.ivars().window.set(window.clone());
     let _ = editor.ivars().scroll.set(scroll);
     let _ = editor.ivars().canvas.set(canvas);
     let _ = editor.ivars().image_view.set(image_view);
     let _ = editor.ivars().marks.set(marks);
+    let _ = editor.ivars().dock.set(dock_view);
+    let _ = editor.ivars().palette.set(palette_buttons);
+    let _ = editor.ivars().zoom_pill.set(zoom_view);
+    let _ = editor.ivars().zoom_label.set(zoom_label);
+    let _ = editor.ivars().crop_hud.set(hud);
+    editor.layout_chrome();
     editor.refresh(false);
     window.center();
     NSApplication::sharedApplication(mtm).activate();
     window.makeKeyAndOrderFront(None);
+    editor.layout_chrome();
     editor.initial_zoom();
     EDITORS.with_borrow_mut(|editors| editors.push(editor));
 }

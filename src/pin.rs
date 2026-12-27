@@ -1,26 +1,28 @@
 //! Pinned screenshots: floating windows above the rest that can be moved and zoomed.
 
 use std::borrow::Cow;
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::path::PathBuf;
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Sel};
-use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSBackingStoreType, NSBeep, NSBezierPath, NSColor, NSControlStateValueOff, NSControlStateValueOn, NSEvent,
-    NSEventModifierFlags, NSGraphicsContext, NSMenu, NSMenuItem, NSPanel, NSResponder, NSScreen, NSView, NSWindow,
-    NSWindowStyleMask,
+    NSAutoresizingMaskOptions, NSBackingStoreType, NSBeep, NSBezierPath, NSButton, NSColor, NSControlStateValueOff,
+    NSControlStateValueOn, NSEvent, NSEventModifierFlags, NSGraphicsContext, NSMenu, NSMenuItem, NSPanel, NSResponder,
+    NSScreen, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow, NSWindowStyleMask,
 };
 use objc2_core_foundation::CFRetained;
 use objc2_core_graphics::{CGContext, CGImage, CGInterpolationQuality};
 use objc2_foundation::{NSObject, NSPoint, NSRect, NSSize, NSString, ns_string};
 
 use crate::capture::Shot;
-use crate::{geometry, keys, output, preview};
+use crate::{assets, geometry, glass, keys, output, preview};
 
 const ZOOMS: [f64; 3] = [0.5, 1.0, 2.0];
 const TRANSLUCENT_ALPHA: f64 = 0.5;
+const CLOSE_SIZE: f64 = 24.0;
+const CLOSE_INSET: f64 = 8.0;
 
 thread_local! {
     static PINS: RefCell<Vec<Retained<PinPanel>>> = const { RefCell::new(Vec::new()) };
@@ -48,6 +50,7 @@ struct PinIvars {
     scale: f64,
     zoom: Cell<f64>,
     translucent: Cell<bool>,
+    close_pill: OnceCell<Retained<NSView>>,
 }
 
 define_class!(
@@ -74,8 +77,29 @@ define_class!(
                 CGContext::set_interpolation_quality(Some(&context), CGInterpolationQuality::High);
                 CGContext::draw_image(Some(&context), bounds, Some(&self.ivars().image));
             }
-            NSColor::colorWithWhite_alpha(0.5, 0.6).setStroke();
+            // Dual-contrast hairline rim keeps the pin visible over matching dark or light windows.
+            NSColor::colorWithWhite_alpha(0.0, 0.35).setStroke();
             NSBezierPath::strokeRect(bounds);
+            let inner = NSRect::new(
+                NSPoint::new(bounds.origin.x + 1.0, bounds.origin.y + 1.0),
+                NSSize::new((bounds.size.width - 2.0).max(0.0), (bounds.size.height - 2.0).max(0.0)),
+            );
+            NSColor::colorWithWhite_alpha(1.0, 0.28).setStroke();
+            NSBezierPath::strokeRect(inner);
+        }
+
+        #[unsafe(method(mouseEntered:))]
+        fn mouse_entered(&self, _event: &NSEvent) {
+            if let Some(pill) = self.ivars().close_pill.get() {
+                glass::set_visible(pill, true, 0.14, 0.10);
+            }
+        }
+
+        #[unsafe(method(mouseExited:))]
+        fn mouse_exited(&self, _event: &NSEvent) {
+            if let Some(pill) = self.ivars().close_pill.get() {
+                glass::set_visible(pill, false, 0.14, 0.10);
+            }
         }
 
         // A double click closes, a single click drags the window by any point.
@@ -100,12 +124,35 @@ define_class!(
         #[unsafe(method(performKeyEquivalent:))]
         fn perform_key_equivalent(&self, event: &NSEvent) -> bool {
             let command = event.modifierFlags().contains(NSEventModifierFlags::Command);
-            if command && event.keyCode() == keys::C {
-                self.copy();
-                true
+            let handled = if command {
+                match event.keyCode() {
+                    keys::C => {
+                        self.copy();
+                        true
+                    }
+                    keys::W => {
+                        self.close();
+                        true
+                    }
+                    keys::EQUAL => {
+                        self.step_zoom(1);
+                        true
+                    }
+                    keys::MINUS => {
+                        self.step_zoom(-1);
+                        true
+                    }
+                    keys::ZERO => {
+                        self.ivars().zoom.set(1.0);
+                        self.apply_zoom();
+                        true
+                    }
+                    _ => false,
+                }
             } else {
-                unsafe { msg_send![super(self), performKeyEquivalent: event] }
-            }
+                false
+            };
+            handled || unsafe { msg_send![super(self), performKeyEquivalent: event] }
         }
 
         #[unsafe(method_id(menuForEvent:))]
@@ -145,6 +192,17 @@ define_class!(
 impl PinView {
     fn copy(&self) {
         output::copy_in_background(self.ivars().image.clone(), self.ivars().scale);
+        if let Some(screen) = self.window().and_then(|w| w.screen()) {
+            preview::popup_on(self.mtm(), "Copied to clipboard", &screen);
+        }
+    }
+
+    fn step_zoom(&self, delta: isize) {
+        let current = self.ivars().zoom.get();
+        let index = ZOOMS.iter().position(|z| (*z - current).abs() < 0.01).unwrap_or(1) as isize;
+        let next = (index + delta).clamp(0, ZOOMS.len() as isize - 1) as usize;
+        self.ivars().zoom.set(ZOOMS[next]);
+        self.apply_zoom();
     }
 
     fn close(&self) {
@@ -215,7 +273,8 @@ pub fn open(mtm: MainThreadMarker, image: CFRetained<CGImage>, scale: f64, place
         return;
     };
 
-    let view_ivars = PinIvars { image, scale, zoom: Cell::new(1.0), translucent: Cell::new(false) };
+    let view_ivars =
+        PinIvars { image, scale, zoom: Cell::new(1.0), translucent: Cell::new(false), close_pill: OnceCell::new() };
     let view = PinView::alloc(mtm).set_ivars(view_ivars);
     let view: Retained<PinView> = unsafe { msg_send![super(view), initWithFrame: NSRect::ZERO] };
     let size = view.size_on(screen.backingScaleFactor());
@@ -245,6 +304,36 @@ pub fn open(mtm: MainThreadMarker, image: CFRetained<CGImage>, scale: f64, place
     // A click on a pinned screenshot makes it key, otherwise Esc and ⌘C would not reach it.
     panel.setBecomesKeyOnlyIfNeeded(false);
     view.setFrame(NSRect::new(NSPoint::ZERO, size));
+    let tracking = unsafe {
+        NSTrackingArea::initWithRect_options_owner_userInfo(
+            NSTrackingArea::alloc(),
+            NSRect::ZERO,
+            NSTrackingAreaOptions::MouseEnteredAndExited
+                | NSTrackingAreaOptions::ActiveAlways
+                | NSTrackingAreaOptions::InVisibleRect,
+            Some(&view),
+            None,
+        )
+    };
+    view.addTrackingArea(&tracking);
+    if size.width >= CLOSE_SIZE + 2.0 * CLOSE_INSET && size.height >= CLOSE_SIZE + 2.0 * CLOSE_INSET {
+        let icon = assets::icon(assets::X, 12.0).unwrap_or_default();
+        let close_btn =
+            unsafe { NSButton::buttonWithImage_target_action(&icon, Some(&view), Some(sel!(closePin:)), mtm) };
+        close_btn.setBordered(false);
+        close_btn.setContentTintColor(Some(&NSColor::labelColor()));
+        glass::describe(&close_btn, "Close", "Close (Esc)");
+        let close_frame = NSRect::new(
+            NSPoint::new(CLOSE_INSET, size.height - CLOSE_SIZE - CLOSE_INSET),
+            NSSize::new(CLOSE_SIZE, CLOSE_SIZE),
+        );
+        let pill = glass::surface(mtm, close_frame, CLOSE_SIZE / 2.0, true, false, &close_btn);
+        pill.setAlphaValue(0.0);
+        pill.setHidden(true);
+        pill.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinYMargin);
+        view.addSubview(&pill);
+        let _ = view.ivars().close_pill.set(pill);
+    }
     panel.setContentView(Some(&view));
     panel.makeFirstResponder(Some(&view));
     panel.orderFrontRegardless();

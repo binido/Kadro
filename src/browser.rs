@@ -15,16 +15,21 @@ use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSApplication, NSAutoresizingMaskOptions, NSBackingStoreType, NSBezierPath,
-    NSColor, NSCompositingOperation, NSEvent, NSFont, NSFontAttributeName, NSForegroundColorAttributeName, NSImage,
+    NSButton, NSColor, NSCompositingOperation, NSEvent, NSEventModifierFlags, NSFont, NSFontAttributeName,
+    NSFontWeightMedium, NSForegroundColorAttributeName, NSGraphicsContext, NSImage, NSImageView, NSLayoutAttribute,
     NSLineBreakMode, NSMenu, NSMenuItem, NSMutableParagraphStyle, NSParagraphStyleAttributeName, NSResponder,
-    NSScrollView, NSSearchField, NSSegmentSwitchTracking, NSSegmentedControl, NSStringDrawingOptions,
-    NSStringNSExtendedStringDrawing, NSTextField, NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask, NSWorkspace,
+    NSScrollView, NSSearchField, NSSearchToolbarItem, NSSegmentSwitchTracking, NSSegmentedControl, NSStackView,
+    NSStringDrawingOptions, NSStringNSExtendedStringDrawing, NSTextAlignment, NSTextField, NSToolbar,
+    NSToolbarDelegate, NSToolbarDisplayMode, NSToolbarFlexibleSpaceItemIdentifier, NSToolbarItem,
+    NSToolbarItemValidation, NSToolbarSpaceItemIdentifier, NSTrackingArea, NSTrackingAreaOptions,
+    NSUserInterfaceLayoutOrientation, NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask, NSWindowToolbarStyle,
+    NSWorkspace,
 };
 use objc2_core_foundation::{CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType};
 use objc2_core_graphics::CGImage;
 use objc2_foundation::{
-    NSArray, NSDate, NSDateFormatter, NSDictionary, NSFileManager, NSNotification, NSObject, NSObjectProtocol, NSPoint,
-    NSRect, NSSize, NSString, NSTimer, NSURL, ns_string,
+    NSArray, NSCopying, NSDate, NSDateFormatter, NSDictionary, NSFileManager, NSNotification, NSObject,
+    NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSTimer, NSURL, ns_string,
 };
 use objc2_image_io::{
     CGImageSource, kCGImageSourceCreateThumbnailFromImageAlways, kCGImageSourceCreateThumbnailWithTransform,
@@ -33,16 +38,15 @@ use objc2_image_io::{
 
 use crate::library::{self, Entry};
 use crate::settings::{self, Settings};
-use crate::{editor, keys, output, sigv4, upload};
+use crate::{assets, editor, glass, keys, output, preview, sigv4, upload};
 
 /// Thumbnails are at most this many pixels on the long side.
 const THUMBNAIL_PIXELS: f64 = 520.0;
 /// How many thumbnails to keep in memory. The earliest loaded are evicted first.
 const CACHED_THUMBNAILS: usize = 240;
 const SPACING: f64 = 12.0;
-const CAPTION: f64 = 34.0;
-const LIST_ROW: f64 = 52.0;
-const BAR_HEIGHT: f64 = 44.0;
+const CAPTION: f64 = 38.0;
+const LIST_ROW: f64 = 56.0;
 
 unsafe extern "C" {
     fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
@@ -142,12 +146,22 @@ struct Item {
     time: String,
 }
 
+/// Empty-state overlay shown when the library has no items or a search yields zero matches.
+struct EmptyState {
+    container: Retained<NSStackView>,
+    icon: Retained<NSImageView>,
+    title: Retained<NSTextField>,
+    subtitle: Retained<NSTextField>,
+    clear_button: Retained<NSButton>,
+}
+
 struct BrowserIvars {
     items: RefCell<Vec<Item>>,
     /// Indexes into `items` of the screenshots shown after search.
     shown: RefCell<Vec<usize>>,
     view: Cell<View>,
     selected: Cell<Option<usize>>,
+    hovered: Cell<Option<usize>>,
     thumbnails: RefCell<HashMap<PathBuf, Retained<NSImage>>>,
     /// Thumbnail load order, used to evict the oldest.
     loaded: RefCell<VecDeque<PathBuf>>,
@@ -156,7 +170,8 @@ struct BrowserIvars {
     scroll: OnceCell<Retained<NSScrollView>>,
     tiles: OnceCell<Retained<Tiles>>,
     search: OnceCell<Retained<NSSearchField>>,
-    count: OnceCell<Retained<NSTextField>>,
+    segments: OnceCell<Retained<NSSegmentedControl>>,
+    empty: OnceCell<EmptyState>,
 }
 
 define_class!(
@@ -169,6 +184,17 @@ define_class!(
         #[unsafe(method(searchChanged:))]
         fn search_changed(&self, _sender: Option<&AnyObject>) {
             self.reload();
+        }
+
+        #[unsafe(method(clearSearch:))]
+        fn clear_search(&self, _sender: Option<&AnyObject>) {
+            if let Some(search) = self.ivars().search.get() {
+                search.setStringValue(ns_string!(""));
+            }
+            self.reload();
+            if let Some(window) = self.ivars().window.get() {
+                window.makeFirstResponder(Some(self.tiles()));
+            }
         }
 
         #[unsafe(method(viewChanged:))]
@@ -190,6 +216,9 @@ define_class!(
         fn copy_selected(&self, _sender: Option<&AnyObject>) {
             if let Some((image, scale)) = self.selected_image() {
                 output::copy_in_background(image, scale);
+                if let Some(screen) = self.ivars().window.get().and_then(|w| w.screen()) {
+                    preview::popup_on(self.mtm(), "Copied to clipboard", &screen);
+                }
             }
         }
 
@@ -215,6 +244,33 @@ define_class!(
     }
 
     unsafe impl NSObjectProtocol for Browser {}
+
+    unsafe impl NSToolbarDelegate for Browser {
+        #[unsafe(method_id(toolbar:itemForItemIdentifier:willBeInsertedIntoToolbar:))]
+        fn toolbar_item(&self, _toolbar: &NSToolbar, identifier: &NSString, _inserted: bool) -> Option<Retained<NSToolbarItem>> {
+            self.toolbar_item_for(identifier)
+        }
+
+        #[unsafe(method_id(toolbarDefaultItemIdentifiers:))]
+        fn default_items(&self, _toolbar: &NSToolbar) -> Retained<NSArray<NSString>> {
+            library_toolbar_identifiers()
+        }
+
+        #[unsafe(method_id(toolbarAllowedItemIdentifiers:))]
+        fn allowed_items(&self, _toolbar: &NSToolbar) -> Retained<NSArray<NSString>> {
+            library_toolbar_identifiers()
+        }
+    }
+
+    unsafe impl NSToolbarItemValidation for Browser {
+        #[unsafe(method(validateToolbarItem:))]
+        fn validate_toolbar_item(&self, item: &NSToolbarItem) -> bool {
+            match item.itemIdentifier().to_string().as_str() {
+                "open" | "copy" | "reveal" | "upload" | "trash" => self.ivars().selected.get().is_some(),
+                _ => true,
+            }
+        }
+    }
 
     unsafe impl NSWindowDelegate for Browser {
         #[unsafe(method(windowDidResize:))]
@@ -242,9 +298,82 @@ define_class!(
 /// Preferences key for the screenshot view mode.
 const VIEW_KEY: &str = "libraryView";
 
+fn library_toolbar_identifiers() -> Retained<NSArray<NSString>> {
+    // SAFETY: system constants are immutable strings that live for the whole process.
+    let (space, flexible) = unsafe { (NSToolbarSpaceItemIdentifier, NSToolbarFlexibleSpaceItemIdentifier) };
+    let mut ids = vec![
+        NSString::from_str("view"),
+        space.copy(),
+        NSString::from_str("open"),
+        NSString::from_str("copy"),
+        NSString::from_str("reveal"),
+    ];
+    if settings::upload_enabled() {
+        ids.push(NSString::from_str("upload"));
+    }
+    ids.push(NSString::from_str("trash"));
+    ids.push(flexible.copy());
+    ids.push(NSString::from_str("search"));
+    NSArray::from_retained_slice(&ids)
+}
+
 impl Browser {
+    fn toolbar_item_for(&self, identifier: &NSString) -> Option<Retained<NSToolbarItem>> {
+        let mtm = self.mtm();
+        let id = identifier.to_string();
+        if id == "search" {
+            let item = NSSearchToolbarItem::initWithItemIdentifier(NSSearchToolbarItem::alloc(mtm), identifier);
+            item.setPreferredWidthForSearchField(250.0);
+            let field = item.searchField();
+            field.setPlaceholderString(Some(ns_string!("Search names, dates and text")));
+            field.setSendsSearchStringImmediately(true);
+            unsafe {
+                field.setTarget(Some(self));
+                field.setAction(Some(sel!(searchChanged:)));
+            }
+            let _ = self.ivars().search.set(field);
+            return Some(item.into_super());
+        }
+        let item = NSToolbarItem::initWithItemIdentifier(NSToolbarItem::alloc(mtm), identifier);
+        if id == "view" {
+            let segments = self.ivars().segments.get()?;
+            item.setLabel(ns_string!("View"));
+            item.setToolTip(Some(ns_string!("Thumbnail Size")));
+            item.setView(Some(segments));
+            return Some(item);
+        }
+        let (label, tip, icon, action) = match id.as_str() {
+            "open" => ("Open in Editor", "Open in Editor (↵)", assets::SQUARE_PEN, objc2::sel!(openSelected:)),
+            "copy" => ("Copy", "Copy (⌘C)", assets::COPY, objc2::sel!(copySelected:)),
+            "reveal" => ("Show in Finder", "Show in Finder", assets::FOLDER_OPEN, objc2::sel!(revealSelected:)),
+            "upload" => ("Upload", "Upload", assets::CLOUD_UPLOAD, objc2::sel!(uploadSelected:)),
+            "trash" => ("Move to Trash", "Move to Trash (⌘⌫)", assets::X, objc2::sel!(trashSelected:)),
+            _ => return None,
+        };
+        item.setLabel(&NSString::from_str(label));
+        item.setToolTip(Some(&NSString::from_str(tip)));
+        item.setImage(assets::icon(icon, 16.0).as_deref());
+        unsafe {
+            item.setTarget(Some(self));
+            item.setAction(Some(action));
+        }
+        Some(item)
+    }
+
     fn tiles(&self) -> &Tiles {
         self.ivars().tiles.get().expect("built with the window")
+    }
+
+    fn validate_toolbar(&self) {
+        if let Some(toolbar) = self.ivars().window.get().and_then(|w| w.toolbar()) {
+            toolbar.validateVisibleItems();
+        }
+    }
+
+    fn set_selected(&self, index: Option<usize>) {
+        self.ivars().selected.set(index);
+        self.tiles().setNeedsDisplay(true);
+        self.validate_toolbar();
     }
 
     /// Rereads the index and applies the search.
@@ -271,17 +400,44 @@ impl Browser {
             .filter(|(_, item)| item.entry.matches(&query, &item.date))
             .map(|(i, _)| i)
             .collect();
-        if let Some(count) = self.ivars().count.get() {
+        if let Some(window) = self.ivars().window.get() {
             let text = match (shown.len(), items.len()) {
+                (0, 0) => String::new(),
+                (1, 1) => "1 screenshot".to_string(),
                 (shown, total) if shown == total => format!("{total} screenshots"),
                 (shown, total) => format!("{shown} of {total}"),
             };
-            count.setStringValue(&NSString::from_str(&text));
+            window.setSubtitle(&NSString::from_str(&text));
         }
+        let total = items.len();
+        let visible_count = shown.len();
         *self.ivars().items.borrow_mut() = items;
         *self.ivars().shown.borrow_mut() = shown;
         self.ivars().selected.set(None);
+        self.ivars().hovered.set(None);
+        self.update_empty_state(total, visible_count, &query);
+        self.validate_toolbar();
         self.relayout();
+    }
+
+    fn update_empty_state(&self, total: usize, visible: usize, query: &str) {
+        let Some(empty) = self.ivars().empty.get() else { return };
+        if visible > 0 {
+            empty.container.setHidden(true);
+            return;
+        }
+        let searching = total > 0 && !query.trim().is_empty();
+        let icon_svg = if searching { assets::MAGNIFIER } else { assets::LIBRARY };
+        empty.icon.setImage(assets::icon(icon_svg, 36.0).as_deref());
+        if searching {
+            empty.title.setStringValue(ns_string!("No matching screenshots"));
+            empty.subtitle.setStringValue(ns_string!("Try a different name, date or word from the screenshot."));
+        } else {
+            empty.title.setStringValue(ns_string!("No screenshots yet"));
+            empty.subtitle.setStringValue(ns_string!("Saved screenshots appear here automatically."));
+        }
+        empty.clear_button.setHidden(!searching);
+        empty.container.setHidden(false);
     }
 
     /// Fits the grid height to the window width and the number of screenshots.
@@ -449,9 +605,31 @@ define_class!(
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
             let Some(browser) = self.ivars().browser.load() else { return };
+            if let Some(window) = self.window() {
+                window.makeFirstResponder(Some(self));
+            }
             self.select_at(&browser, event);
             if event.clickCount() >= 2 {
                 unsafe { msg_send![&*browser, openSelected: std::ptr::null::<AnyObject>()] }
+            }
+        }
+
+        #[unsafe(method(mouseMoved:))]
+        fn mouse_moved(&self, event: &NSEvent) {
+            let Some(browser) = self.ivars().browser.load() else { return };
+            let point = self.convertPoint_fromView(event.locationInWindow(), None);
+            let count = browser.ivars().shown.borrow().len();
+            let hovered = grid(browser.ivars().view.get(), self.bounds().size.width).index_at(point, count);
+            if browser.ivars().hovered.replace(hovered) != hovered {
+                self.setNeedsDisplay(true);
+            }
+        }
+
+        #[unsafe(method(mouseExited:))]
+        fn mouse_exited(&self, _event: &NSEvent) {
+            let Some(browser) = self.ivars().browser.load() else { return };
+            if browser.ivars().hovered.replace(None).is_some() {
+                self.setNeedsDisplay(true);
             }
         }
 
@@ -463,13 +641,58 @@ define_class!(
         #[unsafe(method(keyDown:))]
         fn key_down(&self, event: &NSEvent) {
             let Some(browser) = self.ivars().browser.load() else { return };
-            let command = event.modifierFlags().contains(objc2_app_kit::NSEventModifierFlags::Command);
+            let command = event.modifierFlags().contains(NSEventModifierFlags::Command);
             match event.keyCode() {
-                keys::RETURN | keys::ENTER => unsafe { msg_send![&*browser, openSelected: std::ptr::null::<AnyObject>()] },
+                keys::RETURN | keys::ENTER | keys::SPACE => {
+                    unsafe { msg_send![&*browser, openSelected: std::ptr::null::<AnyObject>()] }
+                }
                 keys::DELETE if command => browser.trash(),
                 keys::C if command => unsafe { msg_send![&*browser, copySelected: std::ptr::null::<AnyObject>()] },
+                keys::F if command => {
+                    if let (Some(window), Some(search)) = (self.window(), browser.ivars().search.get()) {
+                        window.makeFirstResponder(Some(search));
+                    }
+                }
+                keys::W if command => {
+                    if let Some(window) = self.window() {
+                        window.close();
+                    }
+                }
+                keys::ESCAPE => {
+                    if browser.ivars().selected.get().is_some() {
+                        browser.set_selected(None);
+                    } else if browser.ivars().search.get().is_some_and(|s| !s.stringValue().is_empty()) {
+                        unsafe { msg_send![&*browser, clearSearch: std::ptr::null::<AnyObject>()] }
+                    }
+                }
+                keys::LEFT | keys::RIGHT | keys::UP | keys::DOWN => {
+                    self.move_selection(&browser, event.keyCode());
+                }
                 _ => unsafe { msg_send![super(self), keyDown: event] },
             }
+        }
+
+        #[unsafe(method(performKeyEquivalent:))]
+        fn perform_key_equivalent(&self, event: &NSEvent) -> bool {
+            let command = event.modifierFlags().contains(NSEventModifierFlags::Command);
+            let handled = if let Some(browser) = self.ivars().browser.load() {
+                if command && event.keyCode() == keys::F {
+                    if let (Some(window), Some(search)) = (self.window(), browser.ivars().search.get()) {
+                        window.makeFirstResponder(Some(search));
+                    }
+                    true
+                } else if command && event.keyCode() == keys::W {
+                    if let Some(window) = self.window() {
+                        window.close();
+                    }
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            handled || unsafe { msg_send![super(self), performKeyEquivalent: event] }
         }
     }
 );
@@ -487,8 +710,28 @@ impl Tiles {
         let point = self.convertPoint_fromView(event.locationInWindow(), None);
         let count = browser.ivars().shown.borrow().len();
         let index = grid(browser.ivars().view.get(), self.bounds().size.width).index_at(point, count);
-        browser.ivars().selected.set(index);
-        self.setNeedsDisplay(true);
+        browser.set_selected(index);
+    }
+
+    fn move_selection(&self, browser: &Browser, key: u16) {
+        let count = browser.ivars().shown.borrow().len();
+        if count == 0 {
+            return;
+        }
+        let layout = grid(browser.ivars().view.get(), self.bounds().size.width);
+        let cols = layout.columns;
+        let next = match browser.ivars().selected.get() {
+            None => 0,
+            Some(cur) => match key {
+                keys::LEFT => cur.saturating_sub(1),
+                keys::RIGHT => (cur + 1).min(count - 1),
+                keys::UP => cur.saturating_sub(cols),
+                keys::DOWN => (cur + cols).min(count - 1),
+                _ => cur,
+            },
+        };
+        browser.set_selected(Some(next));
+        self.scrollRectToVisible(layout.rect(next));
     }
 }
 
@@ -518,7 +761,7 @@ fn context_menu(mtm: MainThreadMarker, browser: &Browser) -> Retained<NSMenu> {
     menu
 }
 
-/// Draws visible cells: the thumbnail centered in its slot, the caption and the selection frame.
+/// Draws visible cells: framed thumbnail card, hover highlight, caption and selection ring.
 fn draw(browser: &Browser, width: f64, dirty: NSRect) {
     let ivars = browser.ivars();
     let view = ivars.view.get();
@@ -528,8 +771,7 @@ fn draw(browser: &Browser, width: f64, dirty: NSRect) {
     let range = layout.visible(dirty.origin.y, dirty.origin.y + dirty.size.height, shown.len());
     let paragraph = NSMutableParagraphStyle::new();
     paragraph.setLineBreakMode(NSLineBreakMode::ByTruncatingMiddle);
-    let text = |size: f64, color: &NSColor| {
-        let font = NSFont::systemFontOfSize(size);
+    let attrs = |font: Retained<NSFont>, color: &NSColor| {
         // SAFETY: the keys are system text attribute constants, they live for the whole process.
         let keys = unsafe { [NSFontAttributeName, NSForegroundColorAttributeName, NSParagraphStyleAttributeName] };
         NSDictionary::<NSString, AnyObject>::from_slices(
@@ -537,64 +779,102 @@ fn draw(browser: &Browser, width: f64, dirty: NSRect) {
             &[&*font as &AnyObject, color as &AnyObject, &*paragraph as &AnyObject],
         )
     };
-    let name_attributes = text(12.0, &NSColor::labelColor());
-    let detail_attributes = text(11.0, &NSColor::secondaryLabelColor());
+    // SAFETY: `NSFontWeightMedium` is an immutable AppKit constant.
+    let name_attributes =
+        attrs(NSFont::systemFontOfSize_weight(12.0, unsafe { NSFontWeightMedium }), &NSColor::labelColor());
+    let detail_attributes = attrs(glass::tabular_font(11.0), &NSColor::secondaryLabelColor());
+    let well_fill = NSColor::quaternarySystemFillColor();
+    let well_stroke = NSColor::separatorColor();
+    let hover_fill = NSColor::labelColor().colorWithAlphaComponent(0.05);
+    let selected_fill = NSColor::controlAccentColor().colorWithAlphaComponent(0.14);
+    let accent = NSColor::controlAccentColor();
+
     for (position, &index) in shown[range.clone()].iter().enumerate() {
         let position = range.start + position;
         let Some(item) = items.get(index) else { continue };
         let cell = layout.rect(position);
+        let selected = ivars.selected.get() == Some(position);
+        let hovered = ivars.hovered.get() == Some(position);
+
+        let card_path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(cell, 10.0, 10.0);
+        if selected {
+            selected_fill.setFill();
+            card_path.fill();
+        } else if hovered {
+            hover_fill.setFill();
+            card_path.fill();
+        }
+
         let (picture, caption) = if view == View::List {
             let side = LIST_ROW - 12.0;
             (
-                NSRect::new(NSPoint::new(cell.origin.x + 6.0, cell.origin.y + 6.0), NSSize::new(side * 1.5, side)),
+                NSRect::new(NSPoint::new(cell.origin.x + 8.0, cell.origin.y + 6.0), NSSize::new(side * 1.5, side)),
                 NSRect::new(
-                    NSPoint::new(cell.origin.x + side * 1.5 + 18.0, cell.origin.y + 8.0),
-                    NSSize::new(cell.size.width - side * 1.5 - 24.0, 36.0),
+                    NSPoint::new(cell.origin.x + side * 1.5 + 20.0, cell.origin.y + 11.0),
+                    NSSize::new((cell.size.width - side * 1.5 - 30.0).max(0.0), 34.0),
                 ),
             )
         } else {
+            let pad = 6.0;
+            let pic_h = (cell.size.height - CAPTION - pad).max(12.0);
             (
-                NSRect::new(cell.origin, NSSize::new(cell.size.width, cell.size.height - CAPTION)),
                 NSRect::new(
-                    NSPoint::new(cell.origin.x, cell.origin.y + cell.size.height - CAPTION + 4.0),
-                    NSSize::new(cell.size.width, CAPTION - 4.0),
+                    NSPoint::new(cell.origin.x + pad, cell.origin.y + pad),
+                    NSSize::new((cell.size.width - 2.0 * pad).max(12.0), pic_h),
+                ),
+                NSRect::new(
+                    NSPoint::new(cell.origin.x + pad + 2.0, cell.origin.y + cell.size.height - CAPTION + 4.0),
+                    NSSize::new((cell.size.width - 2.0 * pad - 4.0).max(0.0), CAPTION - 6.0),
                 ),
             )
         };
-        if ivars.selected.get() == Some(position) {
-            NSColor::selectedContentBackgroundColor().colorWithAlphaComponent(0.25).setFill();
-            NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(cell, 8.0, 8.0).fill();
-        }
-        match browser.thumbnail(&item.entry.path, item.entry.modified) {
-            Some(image) => {
-                let size = image.size();
-                let fit = (picture.size.width / size.width).min(picture.size.height / size.height);
-                let (w, h) = (size.width * fit, size.height * fit);
-                let rect = NSRect::new(
-                    NSPoint::new(
-                        picture.origin.x + (picture.size.width - w) / 2.0,
-                        picture.origin.y + (picture.size.height - h) / 2.0,
-                    ),
-                    NSSize::new(w, h),
+
+        let well_path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(picture, 8.0, 8.0);
+        well_fill.setFill();
+        well_path.fill();
+
+        if let Some(image) = browser.thumbnail(&item.entry.path, item.entry.modified) {
+            let size = image.size();
+            let inner = NSRect::new(
+                NSPoint::new(picture.origin.x + 4.0, picture.origin.y + 4.0),
+                NSSize::new((picture.size.width - 8.0).max(1.0), (picture.size.height - 8.0).max(1.0)),
+            );
+            let fit = (inner.size.width / size.width).min(inner.size.height / size.height);
+            let (w, h) = (size.width * fit, size.height * fit);
+            let rect = NSRect::new(
+                NSPoint::new(
+                    inner.origin.x + (inner.size.width - w) / 2.0,
+                    inner.origin.y + (inner.size.height - h) / 2.0,
+                ),
+                NSSize::new(w, h),
+            );
+            NSGraphicsContext::saveGraphicsState_class();
+            NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rect, 5.0, 5.0).addClip();
+            unsafe {
+                image.drawInRect_fromRect_operation_fraction_respectFlipped_hints(
+                    rect,
+                    NSRect::ZERO,
+                    NSCompositingOperation::SourceOver,
+                    1.0,
+                    true,
+                    None,
                 );
-                unsafe {
-                    image.drawInRect_fromRect_operation_fraction_respectFlipped_hints(
-                        rect,
-                        NSRect::ZERO,
-                        NSCompositingOperation::SourceOver,
-                        1.0,
-                        true,
-                        None,
-                    );
-                }
             }
-            None => {
-                NSColor::quaternaryLabelColor().setFill();
-                NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(picture, 6.0, 6.0).fill();
-            }
+            NSGraphicsContext::restoreGraphicsState_class();
         }
+
+        if selected {
+            well_path.setLineWidth(2.0);
+            accent.setStroke();
+            well_path.stroke();
+        } else {
+            well_path.setLineWidth(0.5);
+            well_stroke.setStroke();
+            well_path.stroke();
+        }
+
         let name = NSString::from_str(&item.entry.name());
-        let detail = NSString::from_str(&format!("{} {}", item.date, item.time));
+        let detail = NSString::from_str(&format!("{}  {}", item.date, item.time));
         let line = NSRect::new(caption.origin, NSSize::new(caption.size.width, 16.0));
         let below =
             NSRect::new(NSPoint::new(caption.origin.x, caption.origin.y + 16.0), NSSize::new(caption.size.width, 15.0));
@@ -667,6 +947,7 @@ fn build(mtm: MainThreadMarker) -> Retained<Browser> {
         shown: RefCell::new(Vec::new()),
         view: Cell::new(view),
         selected: Cell::new(None),
+        hovered: Cell::new(None),
         thumbnails: RefCell::new(HashMap::new()),
         loaded: RefCell::new(VecDeque::new()),
         loading: RefCell::new(HashSet::new()),
@@ -674,15 +955,20 @@ fn build(mtm: MainThreadMarker) -> Retained<Browser> {
         scroll: OnceCell::new(),
         tiles: OnceCell::new(),
         search: OnceCell::new(),
-        count: OnceCell::new(),
+        segments: OnceCell::new(),
+        empty: OnceCell::new(),
     };
     let browser: Retained<Browser> = unsafe { msg_send![super(Browser::alloc(mtm).set_ivars(ivars)), init] };
-    let size = NSSize::new(900.0, 620.0);
+    let size = NSSize::new(920.0, 640.0);
     let window: Retained<NSWindow> = unsafe {
         msg_send![
             NSWindow::alloc(mtm),
             initWithContentRect: NSRect::new(NSPoint::ZERO, size),
-            styleMask: NSWindowStyleMask::Titled | NSWindowStyleMask::Closable | NSWindowStyleMask::Miniaturizable | NSWindowStyleMask::Resizable,
+            styleMask: NSWindowStyleMask::Titled
+                | NSWindowStyleMask::Closable
+                | NSWindowStyleMask::Miniaturizable
+                | NSWindowStyleMask::Resizable
+                | NSWindowStyleMask::FullSizeContentView,
             backing: NSBackingStoreType::Buffered,
             defer: false,
         ]
@@ -690,21 +976,10 @@ fn build(mtm: MainThreadMarker) -> Retained<Browser> {
     // The window holds BROWSER through the controller, otherwise close() would free it a second time.
     unsafe { window.setReleasedWhenClosed(false) };
     window.setTitle(ns_string!("Library"));
-    window.setContentMinSize(NSSize::new(420.0, 300.0));
+    window.setContentMinSize(NSSize::new(560.0, 340.0));
     window.setDelegate(Some(ProtocolObject::from_ref(&*browser)));
 
-    let root = NSView::initWithFrame(NSView::alloc(mtm), NSRect::new(NSPoint::ZERO, size));
-    let search = NSSearchField::initWithFrame(
-        NSSearchField::alloc(mtm),
-        NSRect::new(NSPoint::new(12.0, size.height - BAR_HEIGHT + 10.0), NSSize::new(320.0, 24.0)),
-    );
-    search.setPlaceholderString(Some(ns_string!("Search names, dates and text")));
-    search.setSendsSearchStringImmediately(true);
-    unsafe {
-        search.setTarget(Some(&browser));
-        search.setAction(Some(sel!(searchChanged:)));
-    }
-    search.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinYMargin);
+    // Build view-mode segmented control before the toolbar delegate asks for it.
     let titles: Vec<_> = ["Small", "Medium", "Large", "List"].iter().map(|t| NSString::from_str(t)).collect();
     let segments = unsafe {
         NSSegmentedControl::segmentedControlWithLabels_trackingMode_target_action(
@@ -716,21 +991,16 @@ fn build(mtm: MainThreadMarker) -> Retained<Browser> {
         )
     };
     segments.setSelectedSegment(View::ALL.iter().position(|v| *v == view).unwrap_or(1) as isize);
-    let segments_size = segments.fittingSize();
-    segments.setFrame(NSRect::new(
-        NSPoint::new(size.width - segments_size.width - 12.0, size.height - BAR_HEIGHT + 10.0),
-        segments_size,
-    ));
-    segments.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin | NSAutoresizingMaskOptions::ViewMinYMargin);
-    let count = NSTextField::labelWithString(ns_string!(""), mtm);
-    count.setTextColor(Some(&NSColor::secondaryLabelColor()));
-    count.setFrame(NSRect::new(NSPoint::new(344.0, size.height - BAR_HEIGHT + 13.0), NSSize::new(200.0, 18.0)));
-    count.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinYMargin);
+    let _ = browser.ivars().segments.set(segments);
 
-    let scroll = NSScrollView::initWithFrame(
-        NSScrollView::alloc(mtm),
-        NSRect::new(NSPoint::ZERO, NSSize::new(size.width, size.height - BAR_HEIGHT)),
-    );
+    let toolbar = NSToolbar::initWithIdentifier(NSToolbar::alloc(mtm), ns_string!("KadroLibrary"));
+    toolbar.setDisplayMode(NSToolbarDisplayMode::IconOnly);
+    toolbar.setDelegate(Some(ProtocolObject::from_ref(&*browser)));
+    window.setToolbar(Some(&toolbar));
+    window.setToolbarStyle(NSWindowToolbarStyle::Unified);
+
+    let root = NSView::initWithFrame(NSView::alloc(mtm), NSRect::new(NSPoint::ZERO, size));
+    let scroll = NSScrollView::initWithFrame(NSScrollView::alloc(mtm), NSRect::new(NSPoint::ZERO, size));
     scroll.setHasVerticalScroller(true);
     scroll.setDrawsBackground(false);
     scroll.setAutoresizingMask(
@@ -742,10 +1012,63 @@ fn build(mtm: MainThreadMarker) -> Retained<Browser> {
             initWithFrame: NSRect::new(NSPoint::ZERO, scroll.contentSize())
         ]
     };
+    let tracking = unsafe {
+        NSTrackingArea::initWithRect_options_owner_userInfo(
+            NSTrackingArea::alloc(),
+            NSRect::ZERO,
+            NSTrackingAreaOptions::MouseMoved
+                | NSTrackingAreaOptions::MouseEnteredAndExited
+                | NSTrackingAreaOptions::ActiveInKeyWindow
+                | NSTrackingAreaOptions::InVisibleRect,
+            Some(&tiles),
+            None,
+        )
+    };
+    tiles.addTrackingArea(&tracking);
     scroll.setDocumentView(Some(&tiles));
-    for subview in [&*search as &NSView, &segments, &count, &scroll] {
-        root.addSubview(subview);
-    }
+    root.addSubview(&scroll);
+
+    // Centered empty state shown when no screenshots exist or a search matches nothing.
+    let icon = NSImageView::new(mtm);
+    icon.setContentTintColor(Some(&NSColor::tertiaryLabelColor()));
+    icon.widthAnchor().constraintEqualToConstant(36.0).setActive(true);
+    icon.heightAnchor().constraintEqualToConstant(36.0).setActive(true);
+    let title = NSTextField::labelWithString(ns_string!("No screenshots yet"), mtm);
+    title.setFont(Some(&assets::semibold_font(15.0)));
+    title.setAlignment(NSTextAlignment::Center);
+    let subtitle = NSTextField::labelWithString(ns_string!("Saved screenshots appear here automatically."), mtm);
+    subtitle.setFont(Some(&assets::font(13.0)));
+    subtitle.setTextColor(Some(&NSColor::secondaryLabelColor()));
+    subtitle.setAlignment(NSTextAlignment::Center);
+    let clear_button = unsafe {
+        NSButton::buttonWithTitle_target_action(
+            ns_string!("Clear Search"),
+            Some(&browser),
+            Some(sel!(clearSearch:)),
+            mtm,
+        )
+    };
+    clear_button.setHidden(true);
+    let empty_stack = NSStackView::stackViewWithViews(
+        &NSArray::from_retained_slice(&[
+            Retained::into_super(Retained::into_super(icon.clone())),
+            Retained::into_super(Retained::into_super(title.clone())),
+            Retained::into_super(Retained::into_super(subtitle.clone())),
+            Retained::into_super(Retained::into_super(clear_button.clone())),
+        ]),
+        mtm,
+    );
+    empty_stack.setOrientation(NSUserInterfaceLayoutOrientation::Vertical);
+    empty_stack.setAlignment(NSLayoutAttribute::CenterX);
+    empty_stack.setSpacing(6.0);
+    empty_stack.setCustomSpacing_afterView(10.0, &icon);
+    empty_stack.setCustomSpacing_afterView(12.0, &subtitle);
+    empty_stack.setTranslatesAutoresizingMaskIntoConstraints(false);
+    empty_stack.setHidden(true);
+    root.addSubview(&empty_stack);
+    empty_stack.centerXAnchor().constraintEqualToAnchor(&root.centerXAnchor()).setActive(true);
+    empty_stack.centerYAnchor().constraintEqualToAnchor_constant(&root.centerYAnchor(), -26.0).setActive(true);
+
     window.setContentView(Some(&root));
     window.center();
     NSApplication::sharedApplication(mtm).activate();
@@ -755,8 +1078,7 @@ fn build(mtm: MainThreadMarker) -> Retained<Browser> {
     let _ = browser.ivars().window.set(window);
     let _ = browser.ivars().scroll.set(scroll);
     let _ = browser.ivars().tiles.set(tiles);
-    let _ = browser.ivars().search.set(search);
-    let _ = browser.ivars().count.set(count);
+    let _ = browser.ivars().empty.set(EmptyState { container: empty_stack, icon, title, subtitle, clear_button });
     browser
 }
 
