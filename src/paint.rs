@@ -44,7 +44,7 @@ pub enum Mode {
 /// The `hidden` annotation is skipped, but counter numbers are counted over the whole list.
 /// `images` are the editor images: bases and added screenshots.
 pub fn draw(context: &CGContext, images: &[CFRetained<CGImage>], doc: &Doc, hidden: Option<usize>, scale: f64) {
-    let (crop, annotations, base) = (doc.state.crop, &doc.annotations, &*images[doc.base]);
+    let (crop, annotations, base) = (doc.state.crop, &doc.annotations, &*images[0]);
     CGContext::save_g_state(Some(context));
     // Core Graphics has the origin at the bottom left, annotations at the top left in whole-base coordinates.
     CGContext::translate_ctm(Some(context), 0.0, crop.height);

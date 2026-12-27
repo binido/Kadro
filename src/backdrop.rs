@@ -1,29 +1,32 @@
-//! Backdrop under the screenshot: background, padding, shadow and corners, plus the background behind a captured window.
+//! Backdrop under the screenshot: background, padding, shadow and corners, plus window corner cleanup.
 //!
 //! The backdrop is part of the editor document, so it can be changed and undone like any edit.
 //! Sizes are in points and are converted to pixels with the screenshot scale.
 
-use std::path::{Path, PathBuf};
+use std::cell::OnceCell;
 use std::ptr;
 
+use objc2::AnyThread;
 use objc2::rc::Retained;
-use objc2::{AnyThread, MainThreadMarker};
 use objc2_app_kit::{
     NSBezierPath, NSColor, NSCompositingOperation, NSGradient, NSGraphicsContext, NSImage, NSImageInterpolation,
-    NSShadow, NSWorkspace,
+    NSShadow,
 };
-use objc2_core_foundation::{CFData, CFRetained, CGPoint, CGRect, CGSize};
+use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGContext, CGImage, CGImageAlphaInfo,
     CGImageByteOrderInfo, kCGColorSpaceSRGB,
 };
 use objc2_core_image::{CIContext, CIImage};
 use objc2_foundation::{NSPoint, NSRect, NSSize};
-use objc2_image_io::CGImageSource;
 
 use crate::annotation::Color;
-use crate::capture::Shot;
-use crate::{measure, preview};
+use crate::measure;
+
+thread_local! {
+    // Reusing one Core Image context per thread avoids rebuilding GPU state while dragging backdrop sliders.
+    static CI_CONTEXT: OnceCell<Retained<CIContext>> = const { OnceCell::new() };
+}
 
 /// Canvas aspect ratios for the popup menu: label and width to height. 0 means unconstrained.
 pub const ASPECTS: [(&str, f64); 7] = [
@@ -335,10 +338,12 @@ fn corner_image(corners: [Color; 4]) -> Option<CFRetained<CGImage>> {
 }
 
 fn blur(image: &CGImage, sigma: f64) -> Option<Retained<CGImage>> {
-    let context = unsafe { CIContext::contextWithOptions(None) };
-    let input = unsafe { CIImage::imageWithCGImage(image) };
-    let output = unsafe { input.imageByClampingToExtent().imageByApplyingGaussianBlurWithSigma(sigma) };
-    unsafe { context.createCGImage_fromRect(&output, input.extent()) }
+    CI_CONTEXT.with(|cell| {
+        let context = cell.get_or_init(|| unsafe { CIContext::contextWithOptions(None) });
+        let input = unsafe { CIImage::imageWithCGImage(image) };
+        let output = unsafe { input.imageByClampingToExtent().imageByApplyingGaussianBlurWithSigma(sigma) };
+        unsafe { context.createCGImage_fromRect(&output, input.extent()) }
+    })
 }
 
 fn draw(image: &CGImage, rect: NSRect) {
@@ -452,69 +457,6 @@ fn fill_corners(pixels: &mut [u32], width: usize, max_run: usize) {
             row[last + 1..].fill(color);
         }
     }
-}
-
-/// Wallpaper of the screen where the window was captured, and that screen's frame in global CG points.
-pub struct Wallpaper {
-    pub path: PathBuf,
-    pub screen: CGRect,
-}
-
-/// Puts the wallpaper or a color under a window captured with its shadow. Window and shadow sit in the middle.
-/// `window` is the window frame in global points, `scale` is pixels per point.
-pub fn behind_window(
-    image: &CGImage,
-    scale: f64,
-    window: CGRect,
-    wallpaper: Option<&Wallpaper>,
-    color: Color,
-) -> Option<CFRetained<CGImage>> {
-    let (width, height) = (CGImage::width(Some(image)) as f64, CGImage::height(Some(image)) as f64);
-    let context = bitmap(width as usize, height as usize)?;
-    let bounds = CGRect::new(CGPoint::ZERO, CGSize::new(width, height));
-    let wallpaper_image = wallpaper.and_then(|w| load(&w.path).map(|image| (image, w.screen)));
-    match wallpaper_image {
-        Some((picture, screen)) => {
-            // Screenshot with shadow in points, centered on the window.
-            let (points_width, points_height) = (width / scale, height / scale);
-            let center = (window.origin.x + window.size.width / 2.0, window.origin.y + window.size.height / 2.0);
-            let region = (center.0 - points_width / 2.0, center.1 - points_height / 2.0);
-            // The wallpaper fills the whole screen, the excess is cropped like in macOS settings.
-            let (picture_width, picture_height) =
-                (CGImage::width(Some(&picture)) as f64, CGImage::height(Some(&picture)) as f64);
-            let cover = (screen.size.width / picture_width).max(screen.size.height / picture_height);
-            let (fill_width, fill_height) = (picture_width * cover, picture_height * cover);
-            let left = screen.origin.x + (screen.size.width - fill_width) / 2.0 - region.0;
-            let top = screen.origin.y + (screen.size.height - fill_height) / 2.0 - region.1;
-            // The context has the origin at the bottom, global points at the top.
-            let rect = CGRect::new(
-                CGPoint::new(left * scale, height - (top + fill_height) * scale),
-                CGSize::new(fill_width * scale, fill_height * scale),
-            );
-            CGContext::draw_image(Some(&context), rect, Some(&picture));
-        }
-        None => {
-            CGContext::set_rgb_fill_color(Some(&context), color.red, color.green, color.blue, 1.0);
-            CGContext::fill_rect(Some(&context), bounds);
-        }
-    }
-    CGContext::draw_image(Some(&context), bounds, Some(image));
-    CGBitmapContextCreateImage(Some(&context))
-}
-
-/// Wallpaper of the screen the window was captured on. None if macOS does not provide it.
-pub fn wallpaper(mtm: MainThreadMarker, shot: &Shot) -> Option<Wallpaper> {
-    let screen = preview::screen_for(mtm, shot)?;
-    let url = NSWorkspace::sharedWorkspace().desktopImageURLForScreen(&screen)?;
-    let path = PathBuf::from(url.path()?.to_string());
-    // Converting between CG and Cocoa coordinates is symmetric.
-    Some(Wallpaper { path, screen: preview::to_cocoa(mtm, screen.frame()) })
-}
-
-fn load(path: &Path) -> Option<CFRetained<CGImage>> {
-    let bytes = std::fs::read(path).ok()?;
-    let source = unsafe { CGImageSource::with_data(&CFData::from_bytes(&bytes), None) }?;
-    unsafe { source.image_at_index(0, None) }
 }
 
 /// Seed for "Shuffle", changes from one click to the next.
@@ -635,22 +577,6 @@ mod tests {
         assert_eq!(measure::pixel(&composed, 5, 5), Some(red));
         assert_eq!(measure::pixel(&composed, 24, 14), Some(red));
         assert_eq!(measure::pixel(&composed, 25, 14), Some([0, 0, 255]));
-    }
-
-    #[test]
-    fn solid_colour_fills_behind_a_window_shadow() {
-        // transparent 4 x 4 image with a green 2 x 2 square in the middle
-        let window_image = {
-            let context = bitmap(4, 4).unwrap();
-            CGContext::set_rgb_fill_color(Some(&context), 0.0, 1.0, 0.0, 1.0);
-            CGContext::fill_rect(Some(&context), CGRect::new(CGPoint::new(1.0, 1.0), CGSize::new(2.0, 2.0)));
-            CGBitmapContextCreateImage(Some(&context)).unwrap()
-        };
-        let white = Color { red: 1.0, green: 1.0, blue: 1.0, alpha: 1.0 };
-        let window = CGRect::new(CGPoint::new(10.0, 10.0), CGSize::new(1.0, 1.0));
-        let composed = behind_window(&window_image, 2.0, window, None, white).unwrap();
-        assert_eq!(measure::pixel(&composed, 0, 0), Some([255, 255, 255]));
-        assert_eq!(measure::pixel(&composed, 1, 1), Some([0, 255, 0]));
     }
 
     #[test]

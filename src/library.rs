@@ -4,6 +4,7 @@
 //! whether text was recognized, and the text itself. Text is recognized in the background one screenshot at a time,
 //! so search also works for screenshots taken before the library was enabled.
 
+use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,6 +13,23 @@ use dispatch2::{DispatchQoS, DispatchQueue, GlobalQueueIdentifier};
 
 use crate::recognize;
 use crate::settings::Settings;
+
+unsafe extern "C" {
+    fn CC_SHA256(data: *const c_void, len: u32, md: *mut u8) -> *mut u8;
+}
+
+/// Computes a lowercase hex SHA-256 digest through CommonCrypto.
+pub fn sha256_hex(data: &[u8]) -> String {
+    let mut digest = [0u8; 32];
+    // SAFETY: `digest` holds 32 bytes for SHA-256 and `data` stays valid for the call.
+    unsafe { CC_SHA256(data.as_ptr().cast(), data.len() as u32, digest.as_mut_ptr()) };
+    hex(&digest)
+}
+
+/// Formats bytes as lowercase hexadecimal text.
+pub fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
 
 /// Image extensions the library picks up from the screenshot folder.
 const EXTENSIONS: [&str; 5] = ["png", "jpg", "jpeg", "heic", "gif"];

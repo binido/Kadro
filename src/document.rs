@@ -64,24 +64,10 @@ impl State {
         State { crop, width: (crop.width / sx).round().max(1.0), height: (crop.height / sy).round().max(1.0) }
     }
 
-    /// Restores everything cropped, keeping the current output pixel density.
-    pub fn uncropped(self, original_width: f64, original_height: f64) -> Self {
-        let density = self.width / self.crop.width;
-        State {
-            crop: PixelRect::new(0.0, 0.0, original_width, original_height),
-            width: (original_width * density).round().max(1.0),
-            height: (original_height * density).round().max(1.0),
-        }
-    }
-
     /// Changes the output width, the height follows the aspect ratio.
     pub fn resized(self, width: f64) -> Self {
         let width = width.round().max(1.0);
         State { width, height: (width * self.height / self.width).round().max(1.0), ..self }
-    }
-
-    pub fn is_cropped(self, original_width: f64, original_height: f64) -> bool {
-        self.crop != PixelRect::new(0.0, 0.0, original_width, original_height)
     }
 
     /// Converts a point from output pixels to base pixels.
@@ -90,14 +76,11 @@ impl State {
     }
 }
 
-/// The whole document: what is visible and at what size, which annotations and over which base.
-/// The base changes only when annotations are flattened into the image.
+/// The whole document: what is visible and at what size, which annotations and optional backdrop.
 #[derive(Clone, PartialEq, Debug)]
 pub struct Doc {
     pub state: State,
     pub annotations: Vec<Annotation>,
-    /// Base index in the editor base list. 0 is the original screenshot.
-    pub base: usize,
     /// Backdrop under the screenshot. None means the screenshot as is.
     pub backdrop: Option<Backdrop>,
 }
@@ -161,15 +144,14 @@ impl<T: Clone + PartialEq> History<T> {
 
 /// Draws the output: the visible part of the base, annotations on top and then the target size.
 /// Without annotations and resizing it is just a crop, without redrawing.
-/// `images` are bases and added screenshots, `scale` is screenshot pixels per point, it sets line widths
-/// and text size are converted to pixels. The canvas draws the `hidden` annotation on top while it is dragged.
+/// `images` holds the original screenshot at index 0 followed by added captures.
 pub fn render(
     images: &[CFRetained<CGImage>],
     doc: &Doc,
     hidden: Option<usize>,
     scale: f64,
 ) -> Option<CFRetained<CGImage>> {
-    let (base, state) = (&*images[doc.base], doc.state);
+    let (base, state) = (&*images[0], doc.state);
     let cropped = CGImage::with_image_in_rect(Some(base), state.crop.cg())?;
     let annotated = if doc.annotations.is_empty() {
         cropped
@@ -205,13 +187,6 @@ pub fn present(
             Some((content, Layout { width, height, card: (0.0, 0.0, width, height), content: (0.0, 0.0) }))
         }
     }
-}
-
-/// Flattens annotations into the whole base, without cropping or resizing.
-pub fn rasterize(images: &[CFRetained<CGImage>], doc: &Doc, scale: f64) -> Option<CFRetained<CGImage>> {
-    let base = &images[doc.base];
-    let (width, height) = (CGImage::width(Some(base)) as f64, CGImage::height(Some(base)) as f64);
-    render(images, &Doc { state: State::original(width, height), ..doc.clone() }, None, scale)
 }
 
 /// 8-bit BGRA in the base color space.
@@ -284,7 +259,7 @@ mod tests {
     }
 
     fn doc(state: State, annotations: Vec<Annotation>) -> Doc {
-        Doc { state, annotations, base: 0, backdrop: None }
+        Doc { state, annotations, backdrop: None }
     }
 
     #[test]
@@ -358,15 +333,6 @@ mod tests {
     fn crop_outside_the_image_is_clamped_to_its_edges() {
         let state = State::original(400.0, 300.0).cropped(PixelRect::new(-50.0, 250.0, 200.0, 200.0));
         assert_eq!(state.crop, PixelRect::new(0.0, 250.0, 150.0, 50.0));
-    }
-
-    #[test]
-    fn uncrop_restores_the_whole_image_at_the_current_density() {
-        let state = State::original(1000.0, 600.0).resized(500.0).cropped(PixelRect::new(0.0, 0.0, 100.0, 100.0));
-        let restored = state.uncropped(1000.0, 600.0);
-        assert_eq!(restored.crop, PixelRect::new(0.0, 0.0, 1000.0, 600.0));
-        assert_eq!((restored.width, restored.height), (500.0, 300.0));
-        assert!(!restored.is_cropped(1000.0, 600.0));
     }
 
     #[test]

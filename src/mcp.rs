@@ -17,8 +17,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use dispatch2::DispatchQueue;
 use objc2::MainThreadMarker;
 use objc2_app_kit::{NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSApplication};
-use objc2_core_foundation::CFRetained;
-use objc2_core_graphics::CGImage;
 use objc2_foundation::{NSString, ns_string};
 
 use kadro_ipc::json::{self, JsonValue};
@@ -32,7 +30,6 @@ use crate::output::{self, CaptureOutcome, CapturedFrame};
 use crate::overlay;
 use crate::scroll;
 use crate::settings::{self, Settings};
-use crate::upload;
 
 /// Maximum simultaneous MCP client connections accepted by Kadro.
 const MAX_CLIENTS: usize = 16;
@@ -167,20 +164,13 @@ pub trait McpDelegate: Send + Sync + 'static {
     ) -> ClientAuthDecision;
     fn confirm_silent_capture(&self, client_name: &str, description: &str, cancel: &AtomicBool) -> bool;
     fn confirm_library_access(&self, client_name: &str, action: &str, cancel: &AtomicBool) -> LibraryAccessDecision;
-    fn confirm_upload(&self, client_name: &str, summary: &str, cancel: &AtomicBool) -> bool;
     fn screen_recording_granted(&self) -> bool;
     fn accessibility_granted(&self) -> bool;
     fn has_last_area(&self) -> bool;
     fn library_enabled(&self) -> bool;
     fn library_entries(&self) -> Vec<library::Entry>;
     fn screenshots_dir(&self) -> PathBuf;
-    fn upload_enabled(&self) -> bool;
-    fn upload_storage(&self) -> upload::Storage;
     fn run_capture(&self, request: CaptureRequest, cancel: &AtomicBool) -> Result<CapturedFrame, IpcError>;
-    fn render_annotated(
-        &self,
-        work: Box<dyn FnOnce() -> Option<CFRetained<CGImage>> + Send>,
-    ) -> Option<CFRetained<CGImage>>;
     fn cancel_active_ui(&self);
     fn on_status_changed(&self);
 }
@@ -307,20 +297,6 @@ impl McpDelegate for AppKitDelegate {
         })
     }
 
-    fn confirm_upload(&self, client_name: &str, summary: &str, cancel: &AtomicBool) -> bool {
-        let title = format!("Upload screenshot requested by \"{client_name}\"?");
-        let body = format!("{summary}\n\nThe image will leave this Mac and be uploaded to your configured S3 storage.");
-        Self::run_modal_on_main(cancel, false, move |mtm| {
-            let alert = NSAlert::new(mtm);
-            alert.setMessageText(&NSString::from_str(&title));
-            alert.setInformativeText(&NSString::from_str(&body));
-            alert.addButtonWithTitle(ns_string!("Upload"));
-            alert.addButtonWithTitle(ns_string!("Cancel"));
-            NSApplication::sharedApplication(mtm).activate();
-            alert.runModal() == NSAlertFirstButtonReturn
-        })
-    }
-
     fn screen_recording_granted(&self) -> bool {
         capture::is_screen_recording_granted()
     }
@@ -343,14 +319,6 @@ impl McpDelegate for AppKitDelegate {
 
     fn screenshots_dir(&self) -> PathBuf {
         Settings::load().directory
-    }
-
-    fn upload_enabled(&self) -> bool {
-        settings::upload_enabled()
-    }
-
-    fn upload_storage(&self) -> upload::Storage {
-        upload::Storage::load()
     }
 
     fn run_capture(&self, request: CaptureRequest, cancel: &AtomicBool) -> Result<CapturedFrame, IpcError> {
@@ -459,26 +427,6 @@ impl McpDelegate for AppKitDelegate {
                 }
             }
         }
-    }
-
-    fn render_annotated(
-        &self,
-        work: Box<dyn FnOnce() -> Option<CFRetained<CGImage>> + Send>,
-    ) -> Option<CFRetained<CGImage>> {
-        // `paint::draw` uses AppKit graphics state and fonts, which require the main thread inside NSApplication.
-        struct SendImage(Option<CFRetained<CGImage>>);
-        // SAFETY: `CGImage` is immutable after creation and safe to transfer across threads.
-        unsafe impl Send for SendImage {}
-        impl SendImage {
-            fn into_inner(self) -> Option<CFRetained<CGImage>> {
-                self.0
-            }
-        }
-        let (tx, rx) = mpsc::channel();
-        DispatchQueue::main().exec_async(move || {
-            let _ = tx.send(SendImage(work()));
-        });
-        rx.recv().ok().and_then(SendImage::into_inner)
     }
 
     fn cancel_active_ui(&self) {
@@ -1072,10 +1020,9 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-    use objc2_core_graphics::{CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace};
+    use objc2_core_graphics::CGImage;
 
     use super::*;
-    use crate::settings::{LinkExpiry, LinkKind};
 
     struct MemoryTrustedStore(Mutex<Vec<TrustedClient>>);
 
@@ -1101,9 +1048,6 @@ mod tests {
         silent_confirm: AtomicBool,
         library_decision: Mutex<LibraryAccessDecision>,
         library_prompts: AtomicUsize,
-        upload_confirm: AtomicBool,
-        upload_enabled: AtomicBool,
-        upload_storage: Mutex<upload::Storage>,
         screen_recording: AtomicBool,
         accessibility: AtomicBool,
         has_last_area: AtomicBool,
@@ -1118,26 +1062,12 @@ mod tests {
 
     impl MockDelegate {
         fn new(screenshots_dir: PathBuf) -> Arc<Self> {
-            let unconfigured = upload::Storage {
-                endpoint: String::new(),
-                region: "us-east-1".into(),
-                bucket: String::new(),
-                prefix: String::new(),
-                public_url: String::new(),
-                access_key: String::new(),
-                secret_key: String::new(),
-                links: LinkKind::Presigned,
-                expiry: LinkExpiry::Day,
-            };
             Arc::new(MockDelegate {
                 auth_decision: Mutex::new(ClientAuthDecision::AllowSession),
                 auth_calls: AtomicUsize::new(0),
                 silent_confirm: AtomicBool::new(true),
                 library_decision: Mutex::new(LibraryAccessDecision::AllowSession),
                 library_prompts: AtomicUsize::new(0),
-                upload_confirm: AtomicBool::new(false),
-                upload_enabled: AtomicBool::new(false),
-                upload_storage: Mutex::new(unconfigured),
                 screen_recording: AtomicBool::new(true),
                 accessibility: AtomicBool::new(true),
                 has_last_area: AtomicBool::new(true),
@@ -1179,10 +1109,6 @@ mod tests {
             *self.library_decision.lock().unwrap()
         }
 
-        fn confirm_upload(&self, _client_name: &str, _summary: &str, _cancel: &AtomicBool) -> bool {
-            self.upload_confirm.load(Ordering::SeqCst)
-        }
-
         fn screen_recording_granted(&self) -> bool {
             self.screen_recording.load(Ordering::SeqCst)
         }
@@ -1205,25 +1131,6 @@ mod tests {
 
         fn screenshots_dir(&self) -> PathBuf {
             self.screenshots_dir.clone()
-        }
-
-        fn upload_enabled(&self) -> bool {
-            self.upload_enabled.load(Ordering::SeqCst)
-        }
-
-        fn upload_storage(&self) -> upload::Storage {
-            let s = self.upload_storage.lock().unwrap();
-            upload::Storage {
-                endpoint: s.endpoint.clone(),
-                region: s.region.clone(),
-                bucket: s.bucket.clone(),
-                prefix: s.prefix.clone(),
-                public_url: s.public_url.clone(),
-                access_key: s.access_key.clone(),
-                secret_key: s.secret_key.clone(),
-                links: s.links,
-                expiry: s.expiry,
-            }
         }
 
         fn run_capture(&self, _request: CaptureRequest, cancel: &AtomicBool) -> Result<CapturedFrame, IpcError> {
@@ -1262,13 +1169,6 @@ mod tests {
                     app: "TestApp".into(),
                 },
             })
-        }
-
-        fn render_annotated(
-            &self,
-            work: Box<dyn FnOnce() -> Option<CFRetained<CGImage>> + Send>,
-        ) -> Option<CFRetained<CGImage>> {
-            work()
         }
 
         fn cancel_active_ui(&self) {
@@ -1322,28 +1222,6 @@ mod tests {
                 ("client_version", JsonValue::from("1.0.0")),
             ]),
         )
-    }
-
-    fn pattern_png(width: usize, height: usize) -> Vec<u8> {
-        let mut pixels: Vec<u32> =
-            (0..width * height).map(|i| 0xff00_0000 | ((i as u32).wrapping_mul(2_654_435_761) >> 8)).collect();
-        let space = CGColorSpace::new_device_rgb();
-        // SAFETY: `pixels` outlives the bitmap context and holds `width * height * 4` bytes.
-        let ctx = unsafe {
-            CGBitmapContextCreate(
-                pixels.as_mut_ptr().cast(),
-                width,
-                height,
-                8,
-                width * 4,
-                space.as_deref(),
-                objc2_core_graphics::CGImageAlphaInfo::NoneSkipFirst.0
-                    | objc2_core_graphics::CGImageByteOrderInfo::Order32Little.0,
-            )
-        }
-        .unwrap();
-        let img = CGBitmapContextCreateImage(Some(&ctx)).unwrap();
-        output::encode_png(&img, 1.0).unwrap()
     }
 
     #[test]
@@ -1441,22 +1319,10 @@ mod tests {
     }
 
     #[test]
-    fn silent_capture_library_and_upload_require_explicit_confirmation() {
+    fn silent_capture_and_library_access_require_explicit_confirmation() {
         let (root, sock, delegate, _trust, server) = start_test_server("confirm");
         delegate.silent_confirm.store(false, Ordering::SeqCst);
         *delegate.library_decision.lock().unwrap() = LibraryAccessDecision::Deny;
-        delegate.upload_enabled.store(true, Ordering::SeqCst);
-        *delegate.upload_storage.lock().unwrap() = upload::Storage {
-            endpoint: "https://s3.example.com".into(),
-            region: "auto".into(),
-            bucket: "shots".into(),
-            prefix: String::new(),
-            public_url: String::new(),
-            access_key: "AKIA_TEST".into(),
-            secret_key: "SECRET_TEST".into(),
-            links: LinkKind::Presigned,
-            expiry: LinkExpiry::Day,
-        };
 
         let mut client = UnixStream::connect(&sock).unwrap();
         assert!(hello(&mut client, "codex").result.is_ok());
@@ -1476,25 +1342,6 @@ mod tests {
             rpc(&mut client, 4, "search_library", JsonValue::Object(Vec::new())).result.unwrap_err().code,
             error_code::USER_CANCELLED
         );
-
-        // Capture interactively to obtain a session image_id, then attempt upload while confirm_upload = false.
-        let cap =
-            rpc(&mut client, 5, "capture_region", JsonValue::object(vec![("include_image", JsonValue::Bool(false))]))
-                .result
-                .unwrap();
-        let img_id = cap.get_str("image_id").unwrap().to_string();
-        let upload_err = rpc(
-            &mut client,
-            6,
-            "upload_image",
-            JsonValue::object(vec![("image_id", JsonValue::from(img_id.as_str()))]),
-        )
-        .result
-        .unwrap_err();
-        assert_eq!(upload_err.code, error_code::USER_CANCELLED);
-        // Ensure no Keychain secret leaks in status or error responses.
-        let status = rpc(&mut client, 7, "get_status", JsonValue::Object(Vec::new())).result.unwrap().to_json_string();
-        assert!(!status.contains("AKIA_TEST") && !status.contains("SECRET_TEST"));
 
         server.stop();
         let _ = std::fs::remove_dir_all(&root);
@@ -1552,7 +1399,7 @@ mod tests {
     }
 
     #[test]
-    fn ocr_qr_library_editing_redaction_and_safe_save_work_end_to_end() {
+    fn ocr_qr_library_and_safe_save_work_end_to_end() {
         let (root, sock, delegate, _trust, server) = start_test_server("e2e");
 
         // Prepare library entries inside screenshots_dir + an illegal symlink escape entry.
@@ -1590,7 +1437,7 @@ mod tests {
         assert!(lib_id.starts_with("lib_"));
         assert_eq!(delegate.library_prompts.load(Ordering::SeqCst), 1);
 
-        // 2. Get screenshot by id + verify OCR and image info without re-prompting.
+        // 2. Get screenshot by id + verify OCR without re-prompting.
         let got = rpc(
             &mut client,
             3,
@@ -1603,6 +1450,7 @@ mod tests {
         .result
         .unwrap();
         assert!(got.get_str("image_base64").is_some());
+        assert_eq!(got.get_str("format"), Some("png"));
         assert!(got.get_u64("transport_width").unwrap() <= 128);
         assert_eq!(delegate.library_prompts.load(Ordering::SeqCst), 1);
 
@@ -1620,22 +1468,11 @@ mod tests {
         .unwrap();
         assert!(ocr.get_str("text").unwrap().contains("quick brown fox"));
 
-        let info = rpc(
-            &mut client,
-            5,
-            "get_image_info",
-            JsonValue::object(vec![("image_id", JsonValue::from(lib_id.as_str()))]),
-        )
-        .result
-        .unwrap();
-        assert_eq!(info.get_str("format"), Some("png"));
-        assert!(info.get_u64("width").unwrap() > 0);
-
         // 3. Reject arbitrary filesystem path as image_id.
         let bad_id = rpc(
             &mut client,
-            6,
-            "get_image_info",
+            5,
+            "recognize_text",
             JsonValue::object(vec![("image_id", JsonValue::from("/etc/passwd"))]),
         )
         .result
@@ -1645,13 +1482,13 @@ mod tests {
         // 4. QR code recognition on captured QR fixture.
         *delegate.capture_fixture.lock().unwrap() = include_bytes!("../tests/fixtures/qr.png").to_vec();
         let qr_cap =
-            rpc(&mut client, 7, "capture_region", JsonValue::object(vec![("include_image", JsonValue::Bool(false))]))
+            rpc(&mut client, 6, "capture_region", JsonValue::object(vec![("include_image", JsonValue::Bool(false))]))
                 .result
                 .unwrap();
         let qr_id = qr_cap.get_str("image_id").unwrap().to_string();
         let codes = rpc(
             &mut client,
-            8,
+            7,
             "recognize_codes",
             JsonValue::object(vec![("image_id", JsonValue::from(qr_id.as_str()))]),
         )
@@ -1663,132 +1500,13 @@ mod tests {
             Some("https://github.com/binido/Kadro")
         );
 
-        // 5. Crop, resize, annotate, solid redact, and safe save on synthetic 64x40 image.
-        *delegate.capture_fixture.lock().unwrap() = pattern_png(64, 40);
-        let pat_cap =
-            rpc(&mut client, 9, "capture_region", JsonValue::object(vec![("include_image", JsonValue::Bool(false))]))
-                .result
-                .unwrap();
-        let pat_id = pat_cap.get_str("image_id").unwrap().to_string();
-
-        let cropped = rpc(
-            &mut client,
-            10,
-            "crop_image",
-            JsonValue::object(vec![
-                ("image_id", JsonValue::from(pat_id.as_str())),
-                ("x", JsonValue::from(4.0)),
-                ("y", JsonValue::from(6.0)),
-                ("width", JsonValue::from(24.0)),
-                ("height", JsonValue::from(16.0)),
-                ("include_image", JsonValue::Bool(false)),
-            ]),
-        )
-        .result
-        .unwrap();
-        assert_eq!((cropped.get_u64("width"), cropped.get_u64("height")), (Some(24), Some(16)));
-        let crop_id = cropped.get_str("image_id").unwrap().to_string();
-
-        let resized = rpc(
-            &mut client,
-            11,
-            "resize_image",
-            JsonValue::object(vec![
-                ("image_id", JsonValue::from(crop_id.as_str())),
-                ("width", JsonValue::from(48u64)),
-                ("include_image", JsonValue::Bool(false)),
-            ]),
-        )
-        .result
-        .unwrap();
-        assert_eq!((resized.get_u64("width"), resized.get_u64("height")), (Some(48), Some(32)));
-
-        let annotated = rpc(
-            &mut client,
-            12,
-            "annotate_image",
-            JsonValue::object(vec![
-                ("image_id", JsonValue::from(pat_id.as_str())),
-                (
-                    "annotations",
-                    JsonValue::Array(vec![JsonValue::object(vec![
-                        ("tool", JsonValue::from("rect")),
-                        ("x", JsonValue::from(5.0)),
-                        ("y", JsonValue::from(5.0)),
-                        ("x2", JsonValue::from(30.0)),
-                        ("y2", JsonValue::from(20.0)),
-                        ("color", JsonValue::from("#3366CC")),
-                        ("size", JsonValue::from("m")),
-                    ])]),
-                ),
-                ("include_image", JsonValue::Bool(false)),
-            ]),
-        )
-        .result
-        .unwrap();
-        assert_eq!(annotated.get_u64("width"), Some(64));
-
-        let redacted = rpc(
-            &mut client,
-            13,
-            "redact_image",
-            JsonValue::object(vec![
-                ("image_id", JsonValue::from(pat_id.as_str())),
-                (
-                    "regions",
-                    JsonValue::Array(vec![JsonValue::object(vec![
-                        ("x", JsonValue::from(8.0)),
-                        ("y", JsonValue::from(6.0)),
-                        ("width", JsonValue::from(20.0)),
-                        ("height", JsonValue::from(14.0)),
-                    ])]),
-                ),
-                ("mode", JsonValue::from("solid")),
-                ("include_image", JsonValue::Bool(true)),
-            ]),
-        )
-        .result
-        .unwrap();
-        let redacted_id = redacted.get_str("image_id").unwrap().to_string();
-        let redacted_png = kadro_ipc::base64::decode(redacted.get_str("image_base64").unwrap()).unwrap();
-        let (redacted_img, _) = output::decode(&redacted_png).unwrap();
-        // Verify solid redaction left a single uniform color inside the redacted box.
-        let mut rgba = vec![0u32; 64 * 40];
-        let space = CGColorSpace::new_device_rgb();
-        // SAFETY: `rgba` holds 64*40 4-byte pixels for the duration of the bitmap context.
-        let ctx = unsafe {
-            CGBitmapContextCreate(
-                rgba.as_mut_ptr().cast(),
-                64,
-                40,
-                8,
-                64 * 4,
-                space.as_deref(),
-                objc2_core_graphics::CGImageAlphaInfo::NoneSkipFirst.0
-                    | objc2_core_graphics::CGImageByteOrderInfo::Order32Little.0,
-            )
-        }
-        .unwrap();
-        objc2_core_graphics::CGContext::draw_image(
-            Some(&ctx),
-            CGRect::new(CGPoint::ZERO, CGSize::new(64.0, 40.0)),
-            Some(&redacted_img),
-        );
-        drop(ctx);
-        let first_redacted = rgba[6 * 64 + 8];
-        for y in 6..20 {
-            for x in 8..28 {
-                assert_eq!(rgba[y * 64 + x], first_redacted, "pixel ({x},{y}) not solidly redacted");
-            }
-        }
-
-        // 6. Save rejects traversal and writes safely inside screenshots_dir without following planted symlinks.
+        // 5. Save rejects traversal and writes safely inside screenshots_dir without following planted symlinks.
         let bad_save = rpc(
             &mut client,
-            14,
+            8,
             "save_image",
             JsonValue::object(vec![
-                ("image_id", JsonValue::from(redacted_id.as_str())),
+                ("image_id", JsonValue::from(qr_id.as_str())),
                 ("filename", JsonValue::from("../escape")),
             ]),
         )
@@ -1800,10 +1518,10 @@ mod tests {
         std::os::unix::fs::symlink(&victim, delegate.screenshots_dir.join("export.png")).unwrap();
         let saved = rpc(
             &mut client,
-            15,
+            9,
             "save_image",
             JsonValue::object(vec![
-                ("image_id", JsonValue::from(redacted_id.as_str())),
+                ("image_id", JsonValue::from(qr_id.as_str())),
                 ("filename", JsonValue::from("export")),
                 ("format", JsonValue::from("png")),
                 ("add_to_library", JsonValue::Bool(false)),

@@ -7,8 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use objc2::{AnyThread, MainThreadMarker};
 use objc2_app_kit::{
-    NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSApplication, NSBeep, NSPasteboard,
-    NSPasteboardTypeString, NSScreen, NSWorkspace,
+    NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSApplication, NSBeep, NSScreen, NSWorkspace,
 };
 use objc2_core_graphics::CGImage;
 use objc2_foundation::{NSArray, NSDictionary, NSLocale, NSString, NSURL, ns_string};
@@ -16,8 +15,8 @@ use objc2_vision::{
     VNDetectBarcodesRequest, VNImageRequestHandler, VNRecognizeTextRequest, VNRequest, VNRequestTextRecognitionLevel,
 };
 
-use crate::preview;
 use crate::settings::Settings;
+use crate::{output, preview};
 
 /// What was found on the screenshot.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -220,14 +219,14 @@ pub fn show(mtm: MainThreadMarker, found: &Found, single_line: bool) {
         return offer_link(mtm, url);
     }
     if !found.codes.is_empty() {
-        copy(&found.codes.join("\n"));
+        output::copy_text(mtm, &found.codes.join("\n"));
         return popup(if found.codes.len() == 1 { "Copied code" } else { "Copied codes" });
     }
     if found.lines.is_empty() {
         NSBeep();
         return popup("No text found");
     }
-    copy(&join(&found.lines, single_line));
+    output::copy_text(mtm, &join(&found.lines, single_line));
     popup("Copied text");
 }
 
@@ -245,15 +244,8 @@ fn offer_link(mtm: MainThreadMarker, url: &str) {
             NSWorkspace::sharedWorkspace().openURL(&url);
         }
     } else if response == NSAlertSecondButtonReturn {
-        copy(url);
+        output::copy_text(mtm, url);
     }
-}
-
-fn copy(text: &str) {
-    let pasteboard = NSPasteboard::generalPasteboard();
-    pasteboard.clearContents();
-    // SAFETY: the system pasteboard type constant lives for the whole process.
-    pasteboard.setString_forType(&NSString::from_str(text), unsafe { NSPasteboardTypeString });
 }
 
 #[cfg(test)]

@@ -4,8 +4,6 @@ use std::path::PathBuf;
 
 use objc2_foundation::{NSNumber, NSString, NSUserDefaults};
 
-use crate::annotation::Color;
-
 pub const COPY_TO_CLIPBOARD: &str = "copyToClipboard";
 pub const SAVE_TO_FILE: &str = "saveToFile";
 pub const FORMAT: &str = "format";
@@ -22,7 +20,6 @@ pub const EDITOR_ZOOM: &str = "editorZoom";
 pub const EDITOR_ON_TOP: &str = "editorOnTop";
 pub const EDITOR_SCROLL_ZOOM: &str = "editorScrollZoom";
 pub const WINDOW_BACKGROUND: &str = "windowBackground";
-pub const WINDOW_COLOR: &str = "windowBackgroundColor";
 pub const RECOGNITION_LANGUAGE: &str = "recognitionLanguage";
 pub const RECOGNITION_SINGLE_LINE: &str = "recognitionSingleLine";
 pub const SCROLL_REVERSE: &str = "scrollReverse";
@@ -55,15 +52,12 @@ pub enum Format {
     Png,
     Jpeg,
     Heic,
-    /// PNG or JPEG depending on the screenshot content.
-    Auto,
 }
 
 impl Format {
-    // Auto is replaced with PNG or JPEG before encoding, so it has no type or extension of its own.
     pub fn uti(self) -> &'static str {
         match self {
-            Format::Png | Format::Auto => "public.png",
+            Format::Png => "public.png",
             Format::Jpeg => "public.jpeg",
             Format::Heic => "public.heic",
         }
@@ -71,7 +65,7 @@ impl Format {
 
     pub fn extension(self) -> &'static str {
         match self {
-            Format::Png | Format::Auto => "png",
+            Format::Png => "png",
             Format::Jpeg => "jpg",
             Format::Heic => "heic",
         }
@@ -80,14 +74,13 @@ impl Format {
 
 impl Choice for Format {
     const DEFAULTS_KEY: &'static str = FORMAT;
-    const ALL: &'static [Self] = &[Format::Png, Format::Jpeg, Format::Heic, Format::Auto];
+    const ALL: &'static [Self] = &[Format::Png, Format::Jpeg, Format::Heic];
 
     fn title(self) -> &'static str {
         match self {
             Format::Png => "PNG",
             Format::Jpeg => "JPEG",
             Format::Heic => "HEIC",
-            Format::Auto => "Auto",
         }
     }
 
@@ -96,7 +89,6 @@ impl Choice for Format {
             Format::Png => "png",
             Format::Jpeg => "jpeg",
             Format::Heic => "heic",
-            Format::Auto => "auto",
         }
     }
 }
@@ -138,23 +130,16 @@ pub enum WindowBackground {
     Clean,
     /// Window with a shadow on a transparent background.
     Shadow,
-    /// Window with a shadow on its screen wallpaper.
-    Wallpaper,
-    /// Window with a shadow on the color from settings.
-    Color,
 }
 
 impl Choice for WindowBackground {
     const DEFAULTS_KEY: &'static str = WINDOW_BACKGROUND;
-    const ALL: &'static [Self] =
-        &[WindowBackground::Clean, WindowBackground::Shadow, WindowBackground::Wallpaper, WindowBackground::Color];
+    const ALL: &'static [Self] = &[WindowBackground::Clean, WindowBackground::Shadow];
 
     fn title(self) -> &'static str {
         match self {
             WindowBackground::Clean => "No shadow",
             WindowBackground::Shadow => "Transparent",
-            WindowBackground::Wallpaper => "Wallpaper",
-            WindowBackground::Color => "Color",
         }
     }
 
@@ -162,8 +147,6 @@ impl Choice for WindowBackground {
         match self {
             WindowBackground::Clean => "clean",
             WindowBackground::Shadow => "shadow",
-            WindowBackground::Wallpaper => "wallpaper",
-            WindowBackground::Color => "color",
         }
     }
 }
@@ -251,92 +234,11 @@ impl Choice for ScrollSpeed {
     }
 }
 
-pub const UPLOAD_ENDPOINT: &str = "uploadEndpoint";
-pub const UPLOAD_REGION: &str = "uploadRegion";
-pub const UPLOAD_BUCKET: &str = "uploadBucket";
-pub const UPLOAD_PREFIX: &str = "uploadPrefix";
-pub const UPLOAD_PUBLIC_URL: &str = "uploadPublicUrl";
 pub const LIBRARY: &str = "library";
-pub const HIDE_ICON: &str = "hideMenuBarIcon";
-pub const CHECK_UPDATES: &str = "checkForUpdates";
-pub const UPLOAD_ENABLED: &str = "uploadEnabled";
-pub const LINKS_ENABLED: &str = "urlSchemeEnabled";
 pub const MCP_ENABLED: &str = "mcpEnabled";
 pub const MCP_AUTHORIZED_CLIENTS: &str = "mcpAuthorizedClients";
-pub const LAST_UPDATE_CHECK: &str = "lastUpdateCheck";
 /// Name of the settings tab opened last.
 pub const SETTINGS_TAB: &str = "settingsTab";
-
-/// Which link to copy after upload.
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub enum LinkKind {
-    /// Upload only.
-    None,
-    /// Presigned link that works for a limited time.
-    Presigned,
-    /// Permanent link to a public bucket or its domain.
-    Public,
-}
-
-impl Choice for LinkKind {
-    const DEFAULTS_KEY: &'static str = "uploadLinks";
-    const ALL: &'static [Self] = &[LinkKind::None, LinkKind::Presigned, LinkKind::Public];
-
-    fn title(self) -> &'static str {
-        match self {
-            LinkKind::None => "No link",
-            LinkKind::Presigned => "Temporary",
-            LinkKind::Public => "Public",
-        }
-    }
-
-    fn key(self) -> &'static str {
-        match self {
-            LinkKind::None => "none",
-            LinkKind::Presigned => "presigned",
-            LinkKind::Public => "public",
-        }
-    }
-}
-
-/// How long a presigned link works. S3 allows at most 7 days.
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub enum LinkExpiry {
-    Hour,
-    Day,
-    Week,
-}
-
-impl LinkExpiry {
-    pub fn seconds(self) -> u64 {
-        match self {
-            LinkExpiry::Hour => 3_600,
-            LinkExpiry::Day => 86_400,
-            LinkExpiry::Week => 604_800,
-        }
-    }
-}
-
-impl Choice for LinkExpiry {
-    const DEFAULTS_KEY: &'static str = "uploadExpiry";
-    const ALL: &'static [Self] = &[LinkExpiry::Hour, LinkExpiry::Day, LinkExpiry::Week];
-
-    fn title(self) -> &'static str {
-        match self {
-            LinkExpiry::Hour => "1 hour",
-            LinkExpiry::Day => "1 day",
-            LinkExpiry::Week => "7 days",
-        }
-    }
-
-    fn key(self) -> &'static str {
-        match self {
-            LinkExpiry::Hour => "hour",
-            LinkExpiry::Day => "day",
-            LinkExpiry::Week => "week",
-        }
-    }
-}
 
 /// How many screenshots the library remembers. Old ones drop out of the index, the files stay.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -382,42 +284,6 @@ impl Choice for LibraryLimit {
     }
 }
 
-/// What to do with `kadro://` links when they are on.
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub enum LinkPolicy {
-    /// Ask before every link.
-    Ask,
-    Allow,
-}
-
-impl Choice for LinkPolicy {
-    // "off" saved by older versions is not recognized, LINKS_ENABLED stores the off state.
-    const DEFAULTS_KEY: &'static str = "urlScheme";
-    const ALL: &'static [Self] = &[LinkPolicy::Ask, LinkPolicy::Allow];
-
-    fn title(self) -> &'static str {
-        match self {
-            LinkPolicy::Ask => "Ask first",
-            LinkPolicy::Allow => "Allow",
-        }
-    }
-
-    fn key(self) -> &'static str {
-        match self {
-            LinkPolicy::Ask => "ask",
-            LinkPolicy::Allow => "allow",
-        }
-    }
-}
-
-/// Color from a `#RRGGBB` string.
-pub fn parse_color(text: &str) -> Option<Color> {
-    let digits = text.strip_prefix('#')?;
-    let rgb = u32::from_str_radix(digits, 16).ok().filter(|_| digits.len() == 6)?;
-    let channel = |shift: u32| f64::from((rgb >> shift) & 0xff) / 255.0;
-    Some(Color { red: channel(16), green: channel(8), blue: channel(0), alpha: 1.0 })
-}
-
 /// When to hide the preview after a screenshot.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum PreviewHiding {
@@ -442,37 +308,6 @@ impl Choice for PreviewHiding {
         match self {
             PreviewHiding::Auto => "auto",
             PreviewHiding::Manual => "manual",
-        }
-    }
-}
-
-/// How to confirm copying and saving when the preview is off.
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Confirmation {
-    /// Kadro's own popup banner.
-    Popup,
-    /// macOS notification.
-    Notification,
-    None,
-}
-
-impl Choice for Confirmation {
-    const DEFAULTS_KEY: &'static str = CONFIRMATION;
-    const ALL: &'static [Self] = &[Confirmation::Popup, Confirmation::Notification, Confirmation::None];
-
-    fn title(self) -> &'static str {
-        match self {
-            Confirmation::Popup => "Pop-up",
-            Confirmation::Notification => "Notification",
-            Confirmation::None => "None",
-        }
-    }
-
-    fn key(self) -> &'static str {
-        match self {
-            Confirmation::Popup => "popup",
-            Confirmation::Notification => "notification",
-            Confirmation::None => "none",
         }
     }
 }
@@ -574,13 +409,13 @@ pub struct Settings {
     pub file_name_template: String,
     pub after_capture: AfterCapture,
     pub preview_hiding: PreviewHiding,
-    pub confirmation: Confirmation,
+    /// Show Kadro's confirmation pop-up when the preview is off.
+    pub confirm_without_preview: bool,
     pub esc_action: EscAction,
     pub default_zoom: DefaultZoom,
     pub editor_on_top: bool,
     pub scroll_zoom: bool,
     pub window_background: WindowBackground,
-    pub window_color: Color,
     /// Text recognition language. None means system languages.
     pub recognition_language: Option<String>,
     /// Join recognized lines into one.
@@ -592,17 +427,8 @@ pub struct Settings {
     /// Keep a library of saved screenshots.
     pub library: bool,
     pub library_limit: LibraryLimit,
-    /// Run `kadro://` links from other apps.
-    pub links_enabled: bool,
-    pub links: LinkPolicy,
     /// Expose Kadro tools to local MCP clients over a private Unix socket. Off by default.
     pub mcp_enabled: bool,
-    /// Upload to storage. Without it the Upload tab and all upload buttons are hidden.
-    pub upload: bool,
-    /// Hide the menu bar icon.
-    pub hide_icon: bool,
-    /// Check once a day whether a new version is out.
-    pub check_updates: bool,
 }
 
 impl Settings {
@@ -632,18 +458,12 @@ impl Settings {
             file_name_template,
             after_capture,
             preview_hiding: choice().unwrap_or(PreviewHiding::Auto),
-            confirmation: choice().unwrap_or(Confirmation::Popup),
+            confirm_without_preview: string(CONFIRMATION).as_deref() != Some("none"),
             esc_action: choice().unwrap_or(EscAction::Copy),
             default_zoom: choice().unwrap_or(DefaultZoom::Actual),
             editor_on_top: flag(EDITOR_ON_TOP).unwrap_or(false),
             scroll_zoom: flag(EDITOR_SCROLL_ZOOM).unwrap_or(false),
             window_background: choice().unwrap_or(WindowBackground::Clean),
-            window_color: string(WINDOW_COLOR).and_then(|text| parse_color(&text)).unwrap_or(Color {
-                red: 1.0,
-                green: 1.0,
-                blue: 1.0,
-                alpha: 1.0,
-            }),
             recognition_language: string(RECOGNITION_LANGUAGE).filter(|language| !language.is_empty()),
             single_line: flag(RECOGNITION_SINGLE_LINE).unwrap_or(false),
             scroll_limit: choice().unwrap_or(ScrollLimit::Long),
@@ -651,20 +471,9 @@ impl Settings {
             scroll_reverse: flag(SCROLL_REVERSE).unwrap_or(false),
             library: flag(LIBRARY).unwrap_or(true),
             library_limit: choice().unwrap_or(LibraryLimit::FiveThousand),
-            // Links turned on before the flag existed stay on.
-            links_enabled: flag(LINKS_ENABLED).unwrap_or_else(|| choice::<LinkPolicy>().is_some()),
-            links: choice().unwrap_or(LinkPolicy::Ask),
             mcp_enabled: flag(MCP_ENABLED).unwrap_or(false),
-            upload: upload_enabled(),
-            hide_icon: flag(HIDE_ICON).unwrap_or(false),
-            check_updates: flag(CHECK_UPDATES).unwrap_or(true),
         }
     }
-}
-
-/// Whether upload is on. Storage configured before the flag existed turns it on.
-pub fn upload_enabled() -> bool {
-    flag(UPLOAD_ENABLED).unwrap_or_else(|| string(UPLOAD_BUCKET).is_some_and(|bucket| !bucket.trim().is_empty()))
 }
 
 /// Saved flag. `None` if the user has not changed it yet.
@@ -717,24 +526,12 @@ mod tests {
         assert_keys_round_trip::<Format>();
         assert_keys_round_trip::<Cursor>();
         assert_keys_round_trip::<PreviewHiding>();
-        assert_keys_round_trip::<Confirmation>();
         assert_keys_round_trip::<AfterCapture>();
         assert_keys_round_trip::<EscAction>();
         assert_keys_round_trip::<DefaultZoom>();
         assert_keys_round_trip::<WindowBackground>();
         assert_keys_round_trip::<ScrollLimit>();
         assert_keys_round_trip::<ScrollSpeed>();
-        assert_keys_round_trip::<LinkKind>();
-        assert_keys_round_trip::<LinkExpiry>();
         assert_keys_round_trip::<LibraryLimit>();
-        assert_keys_round_trip::<LinkPolicy>();
-    }
-
-    #[test]
-    fn window_colour_is_read_from_hex() {
-        let color = parse_color("#3366CC").unwrap();
-        assert_eq!((color.red, color.green, color.blue), (0.2, 0.4, 0.8));
-        assert_eq!(parse_color("336699"), None);
-        assert_eq!(parse_color("#12345"), None);
     }
 }

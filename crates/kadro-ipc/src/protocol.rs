@@ -19,17 +19,11 @@ pub const DEFAULT_MAX_IMAGE_DIMENSION: u32 = 2048;
 /// Hard upper bound on `max_dimension` for transport images.
 pub const MAX_TRANSPORT_IMAGE_DIMENSION: u32 = 4096;
 
-/// Hard upper bound on resize/crop output dimensions to prevent OOM.
-pub const MAX_EDIT_DIMENSION: u32 = 16_384;
-
 /// Maximum number of results returned by `search_library`.
 pub const MAX_SEARCH_RESULTS: usize = 50;
 
 /// Default number of results returned by `search_library`.
 pub const DEFAULT_SEARCH_RESULTS: usize = 20;
-
-/// Maximum number of annotations or redaction regions per tool call.
-pub const MAX_ANNOTATIONS_PER_CALL: usize = 200;
 
 /// Maximum text excerpt length per library search result.
 pub const MAX_TEXT_EXCERPT_CHARS: usize = 240;

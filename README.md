@@ -31,13 +31,13 @@ editing and text recognition on your Mac. No account is needed to get started.
 | --- | --- | --- |
 | Region, window, full screen, repeat and delayed capture | Arrows, shapes, text, counters and highlighting | Offline text, QR and barcode recognition |
 | Scrolling capture, with automatic or manual scrolling | Blur, pixelate, spotlight and magnifier | Searchable screenshot library and floating pins |
-| Retina and multiple displays | Crop, resize, measure, pick colours and add a backdrop | Clipboard, PNG/JPEG/HEIC files and optional S3 uploads |
+| Retina and multiple displays | Crop, resize, measure, pick colours and add a backdrop | Clipboard and PNG/JPEG/HEIC files |
 
 ### Mark up without starting over
 
-Add an arrow, frame a detail or hide a distracting area. Annotations stay editable until you
-rasterize them, and undo lets you revisit your edits. Use the ruler for pixel measurements,
-the colour picker for HEX/RGB/HSL, or Add Capture to combine another region with your image.
+Add an arrow, frame a detail or hide a distracting area. Annotations stay editable, and undo lets
+you revisit your edits. Use the ruler for pixel measurements, the colour picker for HEX/RGB/HSL,
+or Add Capture to combine another region with your image.
 
 <img src="docs/images/editor.png" width="900" alt="Kadro editor with an arrow and rectangle highlighting Copy and Save in a cropped settings screenshot">
 
@@ -61,9 +61,9 @@ name, date or the text inside it in the Library.
 </tr>
 </table>
 
-See the [full user guide](docs/guide.md) for every tool, setting and `kadro://` automation link,
-or the [MCP server guide](docs/mcp.md) to connect Codex, Claude Code, or OpenCode through the
-optional `kadro-mcp` adapter.
+See the [full user guide](docs/guide.md) for every tool and setting, or the
+[MCP server guide](docs/mcp.md) to connect Codex, Claude Code, or OpenCode through the optional
+`kadro-mcp` adapter.
 
 ## Install
 
@@ -86,22 +86,11 @@ Automatic scrolling additionally needs **Accessibility** access; manual scrollin
 If a capture shortcut conflicts with macOS, choose another in **Settings → Shortcuts**, or disable
 the corresponding system shortcut in **Keyboard → Keyboard Shortcuts → Screenshots**.
 
-### Updates
+## Privacy
 
-Kadro can check GitHub for a newer release once a day and open its download page.
-Use **More → Check for Updates…** to check manually, or turn the daily check off in Settings.
-Updates are downloaded and installed manually.
-
-## Privacy and sharing
-
-Capture, editing and Apple Vision text recognition run locally. Library text indexing also stays
-on your Mac. The recognized text is kept as plain text in Application Support until you clear it
-in Settings. The update check contacts GitHub; it can be disabled.
-
-Uploading is optional and sends the selected screenshot to the S3-compatible storage you configure.
-Access keys are stored in macOS Keychain. Choose a temporary link, a public link or no link;
-anyone with a usable share link may be able to view the image. **Test Connection** uploads and
-deletes a small test file in your bucket.
+Capture, editing and Apple Vision text recognition run locally, and `Kadro.app` makes no network
+requests. Library text indexing also stays on your Mac; recognized text is kept as plain text in
+Application Support until you clear it in Settings.
 
 Optional [MCP integration](docs/mcp.md) is off by default and communicates only over a private
 local Unix socket with explicit client approval. Note that an MCP client receiving screenshots or

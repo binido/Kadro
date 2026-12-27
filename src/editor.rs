@@ -6,9 +6,7 @@
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::path::Path;
-use std::ptr::NonNull;
 
-use block2::RcBlock;
 use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyObject, ProtocolObject, Sel};
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
@@ -18,31 +16,30 @@ use objc2_app_kit::{
     NSCellImagePosition, NSClipView, NSColor, NSColorSpace, NSColorWell, NSColorWellStyle, NSCompositingOperation,
     NSControlStateValueOff, NSControlStateValueOn, NSControlTextEditingDelegate, NSCursor, NSEvent,
     NSEventModifierFlags, NSEventType, NSFloatingWindowLevel, NSGraphicsContext, NSGridCellPlacement, NSGridView,
-    NSImage, NSImageScaling, NSImageView, NSMenu, NSMenuDelegate, NSMenuItem, NSMenuToolbarItem, NSModalResponseOK,
-    NSNormalWindowLevel, NSOpenPanel, NSPasteboard, NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardTypeTIFF,
-    NSPopUpButton, NSPopover, NSPopoverBehavior, NSPrintOperation, NSRectFill, NSRectFillUsingOperation, NSResponder,
-    NSSavePanel, NSScreen, NSScrollView, NSScrollViewDidEndLiveMagnifyNotification, NSSlider, NSStackView,
-    NSStackViewGravity, NSTextAlignment, NSTextField, NSTextFieldDelegate, NSTitlePosition, NSToolbar,
-    NSToolbarDelegate, NSToolbarDisplayMode, NSToolbarFlexibleSpaceItemIdentifier, NSToolbarItem,
-    NSToolbarItemValidation, NSToolbarSpaceItemIdentifier, NSTrackingArea, NSTrackingAreaOptions,
-    NSUserInterfaceLayoutOrientation, NSView, NSViewController, NSWindow, NSWindowDelegate, NSWindowStyleMask,
-    NSWindowToolbarStyle,
+    NSImage, NSImageScaling, NSImageView, NSModalResponseOK, NSNormalWindowLevel, NSOpenPanel, NSPasteboard,
+    NSPasteboardTypePNG, NSPasteboardTypeTIFF, NSPopUpButton, NSPopover, NSPopoverBehavior, NSRectFill,
+    NSRectFillUsingOperation, NSResponder, NSSavePanel, NSScreen, NSScrollView,
+    NSScrollViewDidEndLiveMagnifyNotification, NSSlider, NSStackView, NSStackViewGravity, NSTextAlignment, NSTextField,
+    NSTextFieldDelegate, NSTitlePosition, NSToolbar, NSToolbarDelegate, NSToolbarDisplayMode,
+    NSToolbarFlexibleSpaceItemIdentifier, NSToolbarItem, NSToolbarItemValidation, NSToolbarSpaceItemIdentifier,
+    NSTrackingArea, NSTrackingAreaOptions, NSUserInterfaceLayoutOrientation, NSView, NSViewController, NSWindow,
+    NSWindowDelegate, NSWindowStyleMask, NSWindowToolbarStyle,
 };
 use objc2_core_foundation::CFRetained;
 use objc2_core_graphics::CGImage;
 use objc2_foundation::{
     NSAffineTransform, NSArray, NSCopying, NSEdgeInsets, NSNotification, NSNotificationCenter, NSObject,
-    NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSTimer, ns_string,
+    NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, ns_string,
 };
 use objc2_uniform_type_identifiers::UTType;
 
 use crate::annotation::{self, Annotation, Color, Grip, Point, Size, Snap, Tool};
 use crate::backdrop::{self, Backdrop, Fill, Layout};
 use crate::capture::Shot;
-use crate::document::{self, Doc, History, PixelRect, State, present};
+use crate::document::{Doc, History, PixelRect, State, present};
 use crate::paint::{self, Mode};
 use crate::settings::{DefaultZoom, EscAction, Settings};
-use crate::{assets, glass, keys, measure, output, overlay, pin, preview, recognize, upload};
+use crate::{assets, glass, keys, measure, output, overlay, pin, preview, recognize};
 
 const ZOOM_STEP: f64 = 1.25;
 const MIN_ZOOM: f64 = 0.05;
@@ -57,10 +54,6 @@ const DOCK_INSET: f64 = 12.0;
 const DOCK_CLEARANCE: f64 = DOCK_WIDTH + 2.0 * DOCK_INSET;
 /// How many screen points the mouse can miss an annotation by.
 const HIT_TOLERANCE: f64 = 6.0;
-
-unsafe extern "C" {
-    fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
-}
 
 thread_local! {
     static EDITORS: RefCell<Vec<Retained<Editor>>> = const { RefCell::new(Vec::new()) };
@@ -80,7 +73,7 @@ struct Button {
     prominent: bool,
 }
 
-fn buttons() -> [Button; 9] {
+fn buttons() -> [Button; 10] {
     [
         Button {
             id: "undo",
@@ -139,6 +132,14 @@ fn buttons() -> [Button; 9] {
             prominent: false,
         },
         Button {
+            id: "saveAs",
+            label: "Save As…",
+            tooltip: "Save As… (⇧⌘S)",
+            icon: assets::FOLDER_OPEN,
+            action: sel!(saveImageAs:),
+            prominent: false,
+        },
+        Button {
             id: "save",
             label: "Save",
             tooltip: "Save (⌘S)",
@@ -173,7 +174,7 @@ const TOOLBAR_LAYOUT: [&str; 16] = [
     "addCapture",
     "recognize",
     "flex",
-    "more",
+    "saveAs",
     "save",
     "copy",
 ];
@@ -252,7 +253,7 @@ struct CropHud {
 }
 
 struct EditorIvars {
-    /// Document bases and added screenshots. 0 is the original, bases appear when annotations are flattened.
+    /// Original screenshot at index 0, followed by added captures from Add Capture.
     images: RefCell<Vec<CFRetained<CGImage>>>,
     /// Screenshot pixels per point of the screen it was captured on. Used for export DPI and line widths.
     scale: f64,
@@ -337,19 +338,9 @@ define_class!(
             self.sync_zoom();
         }
 
-        #[unsafe(method(uncrop:))]
-        fn uncrop_action(&self, _sender: Option<&AnyObject>) {
-            self.uncrop();
-        }
-
         #[unsafe(method(resize:))]
         fn resize_action(&self, _sender: Option<&AnyObject>) {
             self.ask_size();
-        }
-
-        #[unsafe(method(rasterize:))]
-        fn rasterize_action(&self, _sender: Option<&AnyObject>) {
-            self.rasterize();
         }
 
         #[unsafe(method(zoomIn:))]
@@ -382,11 +373,6 @@ define_class!(
             self.save_as();
         }
 
-        #[unsafe(method(printImage:))]
-        fn print_action(&self, _sender: Option<&AnyObject>) {
-            self.print();
-        }
-
         #[unsafe(method(addCapture:))]
         fn add_capture_action(&self, _sender: Option<&AnyObject>) {
             self.add_capture();
@@ -412,19 +398,9 @@ define_class!(
             self.change_fill(Fill::reversed);
         }
 
-        #[unsafe(method(uploadImage:))]
-        fn upload_image(&self, _sender: Option<&AnyObject>) {
-            upload::upload(self.mtm(), self.rendered(), self.ivars().scale, self.ivars().shot.clone());
-        }
-
         #[unsafe(method(recognizeText:))]
         fn recognize_text(&self, _sender: Option<&AnyObject>) {
             recognize::recognize_and_show(self.rendered());
-        }
-
-        #[unsafe(method(exportGif:))]
-        fn export_gif_action(&self, _sender: Option<&AnyObject>) {
-            self.export_gif();
         }
 
         #[unsafe(method(chooseTool:))]
@@ -483,14 +459,7 @@ define_class!(
             if let Some(editor) = closed {
                 RETIRED.with_borrow_mut(|retired| retired.push(editor));
                 dispatch2::DispatchQueue::main().exec_async(|| drop(RETIRED.take()));
-                // malloc keeps freed screenshot buffers in reserve, and Kadro would stay at hundreds
-                // of megabytes after the editor closes. A second later Core Animation has released
-                // its copies of the image, and the free memory goes back to the system.
-                let relieve = RcBlock::new(|_timer: NonNull<NSTimer>| {
-                    // SAFETY: null means all malloc zones, the function returns only free memory to the system.
-                    unsafe { malloc_zone_pressure_relief(std::ptr::null_mut(), 0) };
-                });
-                unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(1.0, false, &relieve) };
+                output::relieve_memory_later();
             }
         }
     }
@@ -519,24 +488,6 @@ define_class!(
                 "undo" => self.ivars().history.borrow().can_undo(),
                 "redo" => self.ivars().history.borrow().can_redo(),
                 _ => true,
-            }
-        }
-    }
-
-    unsafe impl NSMenuDelegate for Editor {
-        #[unsafe(method(menuNeedsUpdate:))]
-        fn menu_needs_update(&self, menu: &NSMenu) {
-            let (width, height) = self.original_size();
-            let doc = self.doc();
-            let cropped = doc.state.is_cropped(width, height);
-            let has_annotations = !doc.annotations.is_empty();
-            for item in menu.itemArray() {
-                let enabled = match item.tag() {
-                    1 => cropped,
-                    2 | 3 => has_annotations,
-                    _ => true,
-                };
-                item.setEnabled(enabled);
             }
         }
     }
@@ -599,15 +550,6 @@ fn color_of(color: &NSColor) -> Option<Color> {
 impl Editor {
     fn toolbar_item_for(&self, identifier: &NSString) -> Option<Retained<NSToolbarItem>> {
         let id = identifier.to_string();
-        if id == "more" {
-            let item = NSMenuToolbarItem::initWithItemIdentifier(NSMenuToolbarItem::alloc(self.mtm()), identifier);
-            item.setLabel(ns_string!("More"));
-            item.setToolTip(Some(ns_string!("More Actions")));
-            item.setImage(assets::icon(assets::ELLIPSIS, 17.0).as_deref());
-            item.setShowsIndicator(false);
-            item.setMenu(&self.more_menu());
-            return Some(item.into_super());
-        }
         let item = NSToolbarItem::initWithItemIdentifier(NSToolbarItem::alloc(self.mtm()), identifier);
         let ivars = self.ivars();
         let control: Option<(&str, Retained<NSView>)> = match id.as_str() {
@@ -639,45 +581,6 @@ impl Editor {
         Some(item)
     }
 
-    fn more_menu(&self) -> Retained<NSMenu> {
-        let mtm = self.mtm();
-        let menu = NSMenu::new(mtm);
-        menu.setAutoenablesItems(false);
-        menu.setDelegate(Some(ProtocolObject::from_ref(self)));
-        let add = |title: &str, action: Sel, icon: &[u8], tag: isize, key: &str, mods: NSEventModifierFlags| {
-            let item = unsafe {
-                menu.addItemWithTitle_action_keyEquivalent(
-                    &NSString::from_str(title),
-                    Some(action),
-                    &NSString::from_str(key),
-                )
-            };
-            unsafe { item.setTarget(Some(self)) };
-            item.setImage(assets::icon(icon, 15.0).as_deref());
-            item.setTag(tag);
-            if !key.is_empty() {
-                item.setKeyEquivalentModifierMask(mods);
-            }
-        };
-        add("Uncrop", sel!(uncrop:), assets::EXPAND, 1, "", NSEventModifierFlags::empty());
-        add("Rasterize Annotations", sel!(rasterize:), assets::LAYERS, 2, "", NSEventModifierFlags::empty());
-        menu.addItem(&NSMenuItem::separatorItem(mtm));
-        add(
-            "Save As…",
-            sel!(saveImageAs:),
-            assets::FOLDER_OPEN,
-            0,
-            "s",
-            NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
-        );
-        if crate::settings::upload_enabled() {
-            add("Upload", sel!(uploadImage:), assets::CLOUD_UPLOAD, 0, "", NSEventModifierFlags::empty());
-        }
-        add("Export GIF…", sel!(exportGif:), assets::FILM, 3, "", NSEventModifierFlags::empty());
-        add("Print…", sel!(printImage:), assets::PRINTER, 0, "p", NSEventModifierFlags::Command);
-        menu
-    }
-
     fn canvas(&self) -> &Canvas {
         self.ivars().canvas.get().expect("built with the window")
     }
@@ -698,13 +601,8 @@ impl Editor {
         self.ivars().history.borrow().current().state
     }
 
-    fn base(&self, doc: &Doc) -> CFRetained<CGImage> {
-        self.ivars().images.borrow()[doc.base].clone()
-    }
-
-    fn original_size(&self) -> (f64, f64) {
-        let image = &self.ivars().images.borrow()[0];
-        (CGImage::width(Some(image)) as f64, CGImage::height(Some(image)) as f64)
+    fn base(&self) -> CFRetained<CGImage> {
+        self.ivars().images.borrow()[0].clone()
     }
 
     /// Applies a new document: records it in the history and redraws the canvas.
@@ -737,16 +635,6 @@ impl Editor {
         self.refresh(self.state() != before);
     }
 
-    fn uncrop(&self) {
-        let (width, height) = self.original_size();
-        let doc = self.doc();
-        if doc.state.is_cropped(width, height) {
-            self.apply(Doc { state: doc.state.uncropped(width, height), ..doc });
-        } else {
-            NSBeep();
-        }
-    }
-
     /// Crops to the canvas selection converted to output pixels.
     fn crop_to(&self, selection: NSRect) {
         let doc = self.doc();
@@ -763,22 +651,7 @@ impl Editor {
         self.apply(Doc { state: doc.state.cropped(rect), ..doc });
     }
 
-    /// Flattens annotations into a new base. Undo restores both the annotations and the previous base.
-    fn rasterize(&self) {
-        let doc = self.doc();
-        if doc.annotations.is_empty() {
-            return NSBeep();
-        }
-        let Some(image) = document::rasterize(&self.ivars().images.borrow(), &doc, self.ivars().scale) else {
-            return eprintln!("kadro: failed to rasterize annotations");
-        };
-        let base = self.keep(image);
-        self.ivars().selected.set(None);
-        self.sync_controls();
-        self.apply(Doc { annotations: Vec::new(), base, ..doc });
-    }
-
-    /// Stores the image in the editor image list and returns its index.
+    /// Stores an added capture image in the editor image list and returns its index.
     fn keep(&self, image: CFRetained<CGImage>) -> usize {
         let mut images = self.ivars().images.borrow_mut();
         images.push(image);
@@ -1154,7 +1027,7 @@ impl Editor {
 
     /// Ruler click without dragging: two rulers, across and along, between the edges of the flat area under the point.
     fn edge_rulers(&self, click: &Annotation, doc: &Doc) -> Vec<Annotation> {
-        let base = self.base(doc);
+        let base = self.base();
         let crop = doc.state.crop;
         let (left, top) = (crop.x as usize, crop.y as usize);
         let (right, bottom) = (left + crop.width as usize, top + crop.height as usize);
@@ -1206,10 +1079,7 @@ impl Editor {
         let (x, y) = self.output_pixel(p);
         let Some(color) = measure::pixel(&self.rendered(), x, y) else { return NSBeep() };
         let text = measure::format(color, self.ivars().pick_format.get());
-        let pasteboard = NSPasteboard::generalPasteboard();
-        pasteboard.clearContents();
-        // SAFETY: the system pasteboard type constant lives for the whole process.
-        pasteboard.setString_forType(&NSString::from_str(&text), unsafe { NSPasteboardTypeString });
+        output::copy_text(self.mtm(), &text);
         if let Some(screen) = self.window().screen() {
             preview::popup_on(self.mtm(), &format!("Copied {text}"), &screen);
         }
@@ -1245,31 +1115,6 @@ impl Editor {
         self.sync_controls();
         NSApplication::sharedApplication(self.mtm()).activate();
         self.window().makeKeyAndOrderFront(None);
-    }
-
-    /// Two-frame GIF, one second each: with and without annotations.
-    fn export_gif(&self) {
-        let doc = self.doc();
-        let plain = Doc { annotations: Vec::new(), ..doc.clone() };
-        let plain = present(&self.ivars().images.borrow(), &plain, None, self.ivars().scale);
-        let (Some((plain, _)), false) = (plain, doc.annotations.is_empty()) else { return NSBeep() };
-        let panel = NSSavePanel::savePanel(self.mtm());
-        panel.setNameFieldStringValue(&NSString::from_str(&format!("{}.gif", self.window().title())));
-        panel.setCanCreateDirectories(true);
-        if panel.runModal() != NSModalResponseOK {
-            return;
-        }
-        let Some(path) = panel.URL().and_then(|url| url.path()) else { return };
-        let gif = output::encode_gif(&[&self.rendered(), &plain], 1.0);
-        if let Err(err) = gif
-            .ok_or_else(|| std::io::Error::other("encoding failed"))
-            .and_then(|bytes| std::fs::write(path.to_string(), bytes))
-        {
-            let alert = NSAlert::new(self.mtm());
-            alert.setMessageText(ns_string!("Couldn't export the GIF"));
-            alert.setInformativeText(&NSString::from_str(&err.to_string()));
-            alert.runModal();
-        }
     }
 
     /// Shows the backdrop settings under the toolbar button.
@@ -1581,7 +1426,7 @@ impl Editor {
             }
             Some(Drag::Move { index, current, moved, snap, .. }) => {
                 if *moved {
-                    let base = self.base(doc);
+                    let base = self.base();
                     let number = paint::number(&doc.annotations, *index);
                     paint::draw_one(current, number, Some(&base), &images, scale, Mode::Final);
                     guides(*snap, crop, self.base_per_point());
@@ -1637,11 +1482,6 @@ impl Editor {
             alert.setInformativeText(&NSString::from_str(&format!("{err}. Use .png, .jpg or .heic.")));
             alert.runModal();
         }
-    }
-
-    fn print(&self) {
-        let view = self.ivars().image_view.get().expect("built with the window");
-        NSPrintOperation::printOperationWithView(view).runOperation();
     }
 
     /// Asks for a new size. Width and height are linked by aspect ratio.
@@ -1709,7 +1549,6 @@ impl Editor {
             keys::C => self.copy(),
             keys::S if shift => self.save_as(),
             keys::S => self.save(),
-            keys::P => self.print(),
             keys::EQUAL => self.zoom_by(ZOOM_STEP),
             keys::MINUS => self.zoom_by(1.0 / ZOOM_STEP),
             keys::ZERO => self.zoom_actual(),
@@ -2338,7 +2177,6 @@ pub fn open(mtm: MainThreadMarker, image: CFRetained<CGImage>, scale: f64, shot:
         history: RefCell::new(History::new(Doc {
             state: State::original(width, height),
             annotations: Vec::new(),
-            base: 0,
             backdrop: None,
         })),
         pointer: Cell::new(Pointer::Select),

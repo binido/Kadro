@@ -31,7 +31,7 @@ fn temp_socket(label: &str) -> (PathBuf, PathBuf) {
 }
 
 #[test]
-fn all_seventeen_tools_have_valid_schemas_and_english_descriptions() {
+fn all_eleven_tools_have_valid_schemas_and_english_descriptions() {
     let server = KadroMcpServer::with_ipc(IpcClient::new(PathBuf::from("/nonexistent/kadro.sock"), false));
     let tools = server.list_registered_tools();
     let expected: HashSet<&str> = [
@@ -43,15 +43,9 @@ fn all_seventeen_tools_have_valid_schemas_and_english_descriptions() {
         "capture_repeat",
         "recognize_text",
         "recognize_codes",
-        "get_image_info",
         "search_library",
         "get_screenshot",
-        "crop_image",
-        "resize_image",
-        "annotate_image",
-        "redact_image",
         "save_image",
-        "upload_image",
     ]
     .into_iter()
     .collect();
@@ -66,10 +60,10 @@ fn all_seventeen_tools_have_valid_schemas_and_english_descriptions() {
         assert_eq!(schema.get("type").and_then(Value::as_str), Some("object"), "tool {}", tool.name);
     }
 
-    let crop = tools.iter().find(|t| t.name == "crop_image").unwrap();
+    let ocr = tools.iter().find(|t| t.name == "recognize_text").unwrap();
     let required: HashSet<&str> =
-        crop.input_schema.get("required").and_then(Value::as_array).unwrap().iter().filter_map(Value::as_str).collect();
-    assert_eq!(required, HashSet::from(["image_id", "x", "y", "width", "height"]));
+        ocr.input_schema.get("required").and_then(Value::as_array).unwrap().iter().filter_map(Value::as_str).collect();
+    assert_eq!(required, HashSet::from(["image_id"]));
 }
 
 #[test]
@@ -282,12 +276,12 @@ fn stdio_binary_speaks_clean_mcp_jsonrpc_and_never_pollutes_stdout() {
     // 2. Initialized notification.
     send(&mut stdin, json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
 
-    // 3. List all 17 tools.
+    // 3. List all 11 tools.
     send(&mut stdin, json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }));
     let list_resp = recv(&mut stdout);
     assert_eq!(list_resp["id"], 2);
     let tools = list_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 17);
+    assert_eq!(tools.len(), 11);
 
     // 4. Call get_status when Kadro is not running (isolated fake HOME) -> clean structured status.
     send(
@@ -311,7 +305,7 @@ fn stdio_binary_speaks_clean_mcp_jsonrpc_and_never_pollutes_stdout() {
             "jsonrpc": "2.0",
             "id": 4,
             "method": "tools/call",
-            "params": { "name": "get_image_info", "arguments": { "image_id": "/etc/passwd" } }
+            "params": { "name": "recognize_text", "arguments": { "image_id": "/etc/passwd" } }
         }),
     );
     let bad_resp = recv(&mut stdout);

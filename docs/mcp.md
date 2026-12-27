@@ -4,8 +4,8 @@
 
 `kadro-mcp` is an optional local [Model Context Protocol (MCP)](https://modelcontextprotocol.io/)
 stdio adapter that lets AI coding agents such as Codex, Claude Code, and OpenCode trigger Kadro
-captures, run offline Apple Vision OCR and QR detection, search your screenshot library, and edit
-or export images through the running `Kadro.app`.
+captures, run offline Apple Vision OCR and QR detection, search your screenshot library, and export
+images through the running `Kadro.app`.
 
 MCP integration is **off by default**. Users who do not enable it run no IPC listener, open no
 socket, spawn no extra threads, and do not need to install `kadro-mcp`.
@@ -23,7 +23,7 @@ Kadro.app (native AppKit main thread, ScreenCaptureKit, Apple Vision, Core Graph
 ```
 
 - `kadro-mcp` is a thin adapter built with the official Rust MCP SDK (`rmcp`). It does not duplicate
-  capture, OCR, rendering, library, or S3 logic.
+  capture, OCR, library, or export logic.
 - `Kadro.app` itself has no `rmcp` or async runtime dependencies.
 - `kadro-mcp` is spawned on demand by the MCP client and exits when the client closes `stdin`.
 
@@ -148,7 +148,7 @@ never accepted.
 
 | Tool | Description | Confirmation |
 | --- | --- | --- |
-| `get_status` | Reports whether Kadro is running, MCP status, macOS Screen Recording and Accessibility permissions, and whether library/upload are enabled. Never exposes Keychain secrets or credentials. | Client session approval when Kadro is listening |
+| `get_status` | Reports whether Kadro is running, MCP status, macOS Screen Recording and Accessibility permissions, and whether the library and repeat region are available. | Client session approval when Kadro is listening |
 
 ### Capture
 
@@ -164,13 +164,12 @@ fail cleanly with `capture_in_progress`.
 | `capture_scrolling` | `include_image`, `save`, `max_dimension`, `timeout_seconds` | Interactive region + scroll HUD (Esc cancels) |
 | `capture_repeat` | `include_image`, `save`, `max_dimension`, `timeout_seconds` | Explicit macOS alert every time |
 
-### Recognition and inspection
+### Recognition
 
 | Tool | Key parameters | Notes |
 | --- | --- | --- |
 | `recognize_text` | `image_id`, `language`, `single_line` | Runs Apple Vision offline in Kadro's short-lived child process so ML models do not stay resident in memory. |
 | `recognize_codes` | `image_id` | Detects QR codes and barcodes offline and marks `http://` / `https://` URLs. |
-| `get_image_info` | `image_id` | Returns pixel width/height, Retina scale, DPI, format/UTI, color model, alpha flag, and byte size. |
 
 ### Library
 
@@ -179,30 +178,20 @@ fail cleanly with `capture_in_progress`.
 | `search_library` | `query`, `date_from` (`YYYY-MM-DD`), `date_to`, `limit` (`1..=50`, default `20`), `offset` | Explicit library access prompt (`Allow Once` / `Allow for Session` / `Deny`) |
 | `get_screenshot` | `id` (`lib_...`), `include_image`, `max_dimension` | Same library access approval |
 
-### Processing and export
-
-Editing tools are non-destructive: each returns a new session `image_id` and leaves the source
-image untouched.
+### Export
 
 | Tool | Key parameters | Notes |
 | --- | --- | --- |
-| `crop_image` | `image_id`, `x`, `y`, `width`, `height`, `include_image`, `max_dimension` | Pixel-accurate crop via Kadro's document renderer. |
-| `resize_image` | `image_id`, `width`, `height`, `keep_aspect_ratio`, `include_image`, `max_dimension` | High-quality Core Graphics resize (`1..=16384` px). |
-| `annotate_image` | `image_id`, `annotations` (`1..=200` items), `include_image`, `max_dimension` | Supports `arrow`, `line`, `rect`, `oval`, `pen`, `highlighter`, `text`, `counter`, `spotlight`, and `magnifier`. |
-| `redact_image` | `image_id`, `regions` (`1..=200`), `mode` (`solid`, `pixelate`, `blur`), `strength`, `include_image`, `max_dimension` | Defaults to `solid` (irreversible flat average fill), matching Kadro's safe redaction guidance. |
-| `save_image` | `image_id`, `format` (`png`, `jpeg`, `heic`, `auto`), `filename`, `downscale_retina`, `add_to_library` | Writes strictly inside Kadro's configured screenshots folder using a validated plain file name without overwriting existing files or following symlinks. |
-| `upload_image` | `image_id`, `format`, `downscale_retina`, `timeout_seconds` | Uploads to Kadro's configured S3-compatible storage **only after an explicit per-call confirmation alert** showing the destination bucket and link policy. |
+| `save_image` | `image_id`, `format` (`png`, `jpeg`, `heic`), `filename`, `downscale_retina`, `add_to_library` | Writes strictly inside Kadro's configured screenshots folder using a validated plain file name without overwriting existing files or following symlinks. |
 
 ## Limits
 
 - **Inline MCP image transport:** default longest edge `2048` px (configurable `64..=4096`), capped
   at `4 MiB` encoded bytes. Larger images are scaled/compressed only for the MCP transport payload;
-  the full-resolution image referenced by `image_id` stays intact for OCR, cropping, saving, and
-  uploading.
+  the full-resolution image referenced by `image_id` stays intact for OCR and saving.
 - **IPC frame cap:** `16 MiB` per message.
 - **Library search cap:** `50` items per call (`20` by default); text excerpts truncated to `240`
   characters.
-- **Edit bounds:** up to `16,384 × 16,384` px and `200` annotations or redaction regions per call.
 - **Timeouts and cancellation:** interactive captures default to `120 s` (configurable `5..=300 s`);
   MCP client cancellation (`notifications/cancelled`) immediately aborts any open overlay, scroll
   HUD, or confirmation alert in Kadro.
@@ -212,8 +201,8 @@ image untouched.
 > [!WARNING]
 > **External AI models:** Although `Kadro.app` and `kadro-mcp` run entirely on your Mac and open no
 > network ports, **any MCP client that receives screenshots, OCR text, or QR payloads from Kadro
-> may transmit them to an external language model provider.** Redact sensitive regions first or
-> decline prompts when working with secrets.
+> may transmit them to an external language model provider.** Decline prompts when working with
+> sensitive content.
 
 - **Local-only IPC:** Uses a Unix Domain Socket at
   `~/Library/Application Support/Kadro/mcp/kadro.sock` inside a `0700` directory with `0600` socket
@@ -228,15 +217,12 @@ image untouched.
     `osascript`, etc.) can only be allowed for the current session so unrelated scripts cannot reuse
     a persistent grant.
 - **Per-operation consent:** Non-interactive captures (`capture_screen`, active `capture_window`,
-  `capture_repeat`) and `upload_image` always ask for confirmation. Library access
-  (`search_library`, `get_screenshot`, or reading a `lib_...` handle) requires explicit approval.
+  `capture_repeat`) always ask for confirmation. Library access (`search_library`,
+  `get_screenshot`, or reading a `lib_...` handle) requires explicit approval.
 - **No arbitrary filesystem or command access:** Tools accept only opaque `img_...` / `lib_...`
   handles. `save_image` rejects path separators, `..`, dotfiles, and symlinks (`O_NOFOLLOW` +
   `O_CREAT | O_EXCL`), and confined reads reject symlinks, FIFOs (`O_NONBLOCK` + `fstat`), and files
-  outside the screenshots folder. Generic shell execution and arbitrary `kadro://` links are not
-  exposed.
-- **Keychain isolation:** S3 access keys and secret keys stay in macOS Keychain and are never
-  returned over IPC or MCP.
+  outside the screenshots folder. Generic shell execution is not exposed.
 - **macOS TCC compliance:** Kadro never attempts to bypass Screen Recording or Accessibility
   permissions; missing permissions return a structured `permission_denied` error.
 

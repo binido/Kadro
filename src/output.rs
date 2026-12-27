@@ -1,35 +1,34 @@
 //! What happens to a screenshot after capture: clipboard, file and Finder metadata.
 
-use std::collections::HashSet;
 use std::ffi::{CString, c_char, c_int, c_void};
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Mutex, mpsc};
 
+use block2::RcBlock;
 use dispatch2::{DispatchQoS, DispatchQueue, GlobalQueueIdentifier};
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2_app_kit::{NSPasteboard, NSPasteboardTypePNG};
+use objc2_app_kit::{NSPasteboard, NSPasteboardTypePNG, NSPasteboardTypeString};
 use objc2_core_foundation::{
     CFData, CFDictionary, CFMutableData, CFNumber, CFRetained, CFString, CGPoint, CGRect, CGSize,
 };
-use objc2_core_graphics::CGColorSpace;
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGBitmapContextCreateImage, CGContext, CGImage, CGImageAlphaInfo, CGImageByteOrderInfo,
     CGInterpolationQuality,
 };
 use objc2_foundation::{
     NSArray, NSData, NSDate, NSDateFormatter, NSDictionary, NSNumber, NSPropertyListFormat,
-    NSPropertyListSerialization, NSString,
+    NSPropertyListSerialization, NSString, NSTimer,
 };
 use objc2_image_io::{
-    CGImageDestination, CGImageSource, kCGImageDestinationLossyCompressionQuality, kCGImagePropertyColorModel,
-    kCGImagePropertyDPIHeight, kCGImagePropertyDPIWidth, kCGImagePropertyGIFDelayTime, kCGImagePropertyGIFDictionary,
-    kCGImagePropertyGIFLoopCount, kCGImagePropertyHasAlpha,
+    CGImageDestination, CGImageSource, kCGImageDestinationLossyCompressionQuality, kCGImagePropertyDPIHeight,
+    kCGImagePropertyDPIWidth,
 };
 
 use crate::capture::{Kind, Shot};
@@ -45,6 +44,7 @@ unsafe extern "C" {
         position: u32,
         options: c_int,
     ) -> c_int;
+    fn malloc_zone_pressure_relief(zone: *mut c_void, goal: usize) -> usize;
 }
 
 /// Where the next area screenshot goes instead of the usual output.
@@ -146,7 +146,7 @@ fn take_route() -> Route {
     }
 }
 
-/// Delivers a screenshot: adds the background behind a window if one is chosen, then copies, saves and shows it.
+/// Delivers a screenshot: trims window margins and squares corners if configured, then copies, saves and shows it.
 pub fn deliver(image: &CGImage, scale: f64, shot: &Shot) {
     // The window is captured with a margin, the empty space around it is unwanted in every mode.
     let cropped = if shot.kind == Kind::Window { backdrop::crop_transparent(image) } else { None };
@@ -160,22 +160,7 @@ pub fn deliver(image: &CGImage, scale: f64, shot: &Shot) {
         Route::Text => return recognize::recognize_and_show(retain(image)),
         Route::Normal | Route::Scroll => {}
     }
-    let settings = Settings::load();
-    let background = settings.window_background;
-    if shot.kind == Kind::Window && matches!(background, WindowBackground::Wallpaper | WindowBackground::Color) {
-        // The screen wallpaper is looked up on the main thread, drawing and output go back to the background.
-        let (image, shot, color) = (retain(image), shot.clone(), settings.window_color);
-        return DispatchQueue::main().exec_async(move || {
-            let Some(mtm) = MainThreadMarker::new() else { return };
-            let wallpaper =
-                if background == WindowBackground::Wallpaper { backdrop::wallpaper(mtm, &shot) } else { None };
-            in_background(move || {
-                let framed = backdrop::behind_window(&image, scale, shot.global_rect, wallpaper.as_ref(), color);
-                finish(framed.as_deref().unwrap_or(&image), scale, &shot);
-            });
-        });
-    }
-    if shot.kind == Kind::Window && background == WindowBackground::Clean {
+    if shot.kind == Kind::Window && Settings::load().window_background == WindowBackground::Clean {
         // With transparent corners a screenshot on a light background gets white wedges around the rounding.
         let squared = backdrop::square_corners(image, scale);
         return finish(squared.as_deref().unwrap_or(image), scale, shot);
@@ -211,7 +196,7 @@ fn finish(image: &CGImage, scale: f64, shot: &Shot) {
         match after_capture {
             AfterCapture::Preview => preview::show(mtm, image, scale, shot, copied || saved.is_some()),
             AfterCapture::Editor => editor::open(mtm, image, scale, Some(shot), "Screenshot"),
-            AfterCapture::Nothing => preview::confirm(mtm, copied, saved.as_deref(), &shot),
+            AfterCapture::Nothing => preview::confirm(mtm, copied, saved.is_some(), &shot),
         }
     });
 }
@@ -226,6 +211,23 @@ pub fn copy_in_background(image: CFRetained<CGImage>, scale: f64) {
     in_background(move || {
         copy(&image, scale);
     });
+}
+
+/// Copies plain text to the system clipboard on the main thread.
+pub fn copy_text(_mtm: MainThreadMarker, text: &str) {
+    let pasteboard = NSPasteboard::generalPasteboard();
+    pasteboard.clearContents();
+    // SAFETY: the system pasteboard string type constant lives for the whole process.
+    pasteboard.setString_forType(&NSString::from_str(text), unsafe { NSPasteboardTypeString });
+}
+
+/// Returns freed screenshot buffers held by malloc back to the OS after Core Animation finishes teardown.
+pub fn relieve_memory_later() {
+    let relieve = RcBlock::new(|_timer: NonNull<NSTimer>| {
+        // SAFETY: null means all malloc zones, and the call only returns unused pages.
+        unsafe { malloc_zone_pressure_relief(std::ptr::null_mut(), 0) };
+    });
+    unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(1.0, false, &relieve) };
 }
 
 /// Puts the screenshot on the clipboard as PNG. Returns the encoded bytes so they are not encoded twice.
@@ -282,11 +284,7 @@ pub fn encoded(
 ) -> std::io::Result<(Vec<u8>, String, Format)> {
     let settings = Settings::load();
     let downscaled = (settings.downscale_retina && scale > 1.0).then(|| downscale(image, scale)).flatten();
-    let format = match settings.format {
-        Format::Auto if looks_like_photo(image) => Format::Jpeg,
-        Format::Auto => Format::Png,
-        format => format,
-    };
+    let format = settings.format;
     let bytes = match (&downscaled, png) {
         // The same screenshot in the same format is already encoded for the clipboard.
         (None, Some(png)) if format == Format::Png => Some(png.to_vec()),
@@ -332,89 +330,7 @@ pub fn encode_png(image: &CGImage, scale: f64) -> Option<Vec<u8>> {
 
 /// Encodes `image` in `format` using the given lossy compression quality (`0.0..=1.0`).
 pub fn encode_with_quality(image: &CGImage, format: Format, scale: f64, quality: f64) -> Option<Vec<u8>> {
-    let resolved = match format {
-        Format::Auto if looks_like_photo(image) => Format::Jpeg,
-        Format::Auto => Format::Png,
-        other => other,
-    };
-    encode_inner(image, resolved, scale, quality)
-}
-
-/// Resolves `Format::Auto` for `image` into concrete `Png` or `Jpeg`.
-pub fn resolve_format(image: &CGImage, format: Format) -> Format {
-    match format {
-        Format::Auto if looks_like_photo(image) => Format::Jpeg,
-        Format::Auto => Format::Png,
-        other => other,
-    }
-}
-
-/// Basic image metadata read through ImageIO without decoding pixel buffers.
-#[derive(Clone, PartialEq, Debug)]
-pub struct ImageMetadata {
-    pub width: usize,
-    pub height: usize,
-    pub scale: f64,
-    pub dpi_x: Option<f64>,
-    pub dpi_y: Option<f64>,
-    pub uti: Option<String>,
-    pub format: Option<String>,
-    pub color_model: Option<String>,
-    pub has_alpha: bool,
-    pub byte_size: usize,
-}
-
-/// Inspects encoded image bytes and returns dimensions, DPI scale, format and color metadata.
-pub fn inspect_image(bytes: &[u8]) -> Option<ImageMetadata> {
-    let source = unsafe { CGImageSource::with_data(&CFData::from_bytes(bytes), None) }?;
-    let image = unsafe { source.image_at_index(0, None) }?;
-    let width = CGImage::width(Some(&image));
-    let height = CGImage::height(Some(&image));
-    let uti = unsafe { source.r#type() }.map(|t| t.to_string());
-    let format = uti.as_deref().and_then(|u| match u {
-        "public.png" => Some("png".into()),
-        "public.jpeg" => Some("jpeg".into()),
-        "public.heic" => Some("heic".into()),
-        "com.compuserve.gif" => Some("gif".into()),
-        "public.tiff" => Some("tiff".into()),
-        "org.webmproject.webp" => Some("webp".into()),
-        _ => None,
-    });
-    let mut dpi_x = None;
-    let mut dpi_y = None;
-    let mut color_model = None;
-    let mut has_alpha = false;
-    if let Some(properties) = unsafe { source.properties_at_index(0, None) } {
-        // SAFETY: ImageIO property dictionaries have string keys and are toll-free bridged to NSDictionary.
-        let properties: &NSDictionary<NSString, AnyObject> = unsafe { bridge::toll_free(&*properties) };
-        // SAFETY: ImageIO property key constants are static CFStrings toll-free bridged to NSString.
-        let (key_x, key_y, key_color, key_alpha): (&NSString, &NSString, &NSString, &NSString) = unsafe {
-            (
-                bridge::toll_free(kCGImagePropertyDPIWidth),
-                bridge::toll_free(kCGImagePropertyDPIHeight),
-                bridge::toll_free(kCGImagePropertyColorModel),
-                bridge::toll_free(kCGImagePropertyHasAlpha),
-            )
-        };
-        dpi_x = bridge::number(properties, key_x).map(|n| n.doubleValue());
-        dpi_y = bridge::number(properties, key_y).map(|n| n.doubleValue());
-        has_alpha = bridge::number(properties, key_alpha).is_some_and(|n| n.boolValue());
-        color_model =
-            properties.objectForKey(key_color).and_then(|v| v.downcast::<NSString>().ok()).map(|s| s.to_string());
-    }
-    let scale = (dpi_x.unwrap_or(72.0) / 72.0).max(1.0);
-    Some(ImageMetadata {
-        width,
-        height,
-        scale,
-        dpi_x,
-        dpi_y,
-        uti,
-        format,
-        color_model,
-        has_alpha,
-        byte_size: bytes.len(),
-    })
+    encode_inner(image, format, scale, quality)
 }
 
 /// Scales `image` to exact pixel dimensions with high-quality Core Graphics interpolation.
@@ -471,47 +387,11 @@ fn encode_inner(image: &CGImage, format: Format, scale: f64, quality: f64) -> Op
     unsafe { destination.finalize() }.then(|| data.to_vec())
 }
 
-/// Animated GIF of frames that loop, switching every `seconds`.
-pub fn encode_gif(frames: &[&CGImage], seconds: f64) -> Option<Vec<u8>> {
-    let data = CFMutableData::new(None, 0)?;
-    let gif = CFString::from_static_str("com.compuserve.gif");
-    let destination = unsafe { CGImageDestination::with_data(&data, &gif, frames.len(), None) }?;
-    // SAFETY: the keys are ImageIO constants, they live for the whole process.
-    let (dictionary, loop_count, delay) =
-        unsafe { (kCGImagePropertyGIFDictionary, kCGImagePropertyGIFLoopCount, kCGImagePropertyGIFDelayTime) };
-    let gif_properties = |key: &CFString, value: &CFNumber| {
-        let inner = CFDictionary::<CFString, CFNumber>::from_slices(&[key], &[value]);
-        CFDictionary::<CFString, CFDictionary<CFString, CFNumber>>::from_slices(&[dictionary], &[&inner])
-    };
-    // 0 repeats means an endless loop.
-    unsafe { destination.set_properties(Some(gif_properties(loop_count, &CFNumber::new_i32(0)).as_ref())) };
-    let frame = gif_properties(delay, &CFNumber::new_f64(seconds));
-    for image in frames {
-        unsafe { destination.add_image(image, Some(frame.as_ref())) };
-    }
-    unsafe { destination.finalize() }.then(|| data.to_vec())
-}
-
 /// Scales the screenshot down to a size in points. Returns None if the context could not be created.
 fn downscale(image: &CGImage, scale: f64) -> Option<CFRetained<CGImage>> {
     let width = (CGImage::width(Some(image)) as f64 / scale).round() as usize;
     let height = (CGImage::height(Some(image)) as f64 / scale).round() as usize;
-    let space = CGImage::color_space(Some(image));
-    let context = unsafe {
-        CGBitmapContextCreate(
-            std::ptr::null_mut(),
-            width,
-            height,
-            8,
-            0,
-            space.as_deref(),
-            CGImageAlphaInfo::PremultipliedFirst.0 | CGImageByteOrderInfo::Order32Little.0,
-        )
-    }?;
-    CGContext::set_interpolation_quality(Some(&context), CGInterpolationQuality::High);
-    let bounds = CGRect::new(CGPoint::ZERO, CGSize::new(width as f64, height as f64));
-    CGContext::draw_image(Some(&context), bounds, Some(image));
-    CGBitmapContextCreateImage(Some(&context))
+    resize_cgimage(image, width, height)
 }
 
 fn copy_to_clipboard(png: &[u8]) {
@@ -528,12 +408,8 @@ fn now(format: &str) -> String {
 
 /// Example file name with extension for the Settings preview.
 pub fn preview_file_name(template: &str, format: Format) -> String {
-    let ext = match format {
-        Format::Auto => Format::Png.extension(),
-        other => other.extension(),
-    };
     let name = file_name(template, &now("yyyy-MM-dd"), &now("HH.mm.ss"), "Region", "Safari");
-    format!("{name}.{ext}")
+    format!("{name}.{}", format.extension())
 }
 
 /// File name from the template with {date}, {time}, {mode} and {app} placeholders.
@@ -604,42 +480,10 @@ fn mark_as_screenshot(path: &Path, shot: &Shot) {
     }
 }
 
-/// Whether the screenshot looks like a photo or a gradient that suits JPEG better.
-fn looks_like_photo(image: &CGImage) -> bool {
-    const SIDE: usize = 160;
-    let (width, height) = (CGImage::width(Some(image)), CGImage::height(Some(image)));
-    let ratio = (SIDE as f64 / width.max(height) as f64).min(1.0);
-    let (w, h) = (((width as f64 * ratio) as usize).max(1), ((height as f64 * ratio) as usize).max(1));
-    let mut pixels = vec![0u32; w * h];
-    let space = CGColorSpace::new_device_rgb();
-    let Some(context) = (unsafe {
-        CGBitmapContextCreate(
-            pixels.as_mut_ptr().cast(),
-            w,
-            h,
-            8,
-            w * 4,
-            space.as_deref(),
-            CGImageAlphaInfo::NoneSkipFirst.0 | CGImageByteOrderInfo::Order32Little.0,
-        )
-    }) else {
-        return false;
-    };
-    // No smoothing: blending pixels while scaling down adds extra colors even to text.
-    CGContext::set_interpolation_quality(Some(&context), CGInterpolationQuality::None);
-    CGContext::draw_image(Some(&context), CGRect::new(CGPoint::ZERO, CGSize::new(w as f64, h as f64)), Some(image));
-    drop(context);
-    is_photographic(&pixels)
-}
-
-/// Interfaces and text have few distinct colors, in photos and noise almost every pixel is unique.
-fn is_photographic(pixels: &[u32]) -> bool {
-    let unique: HashSet<_> = pixels.iter().map(|p| p & 0x00ff_ffff).collect();
-    unique.len() * 4 > pixels.len()
-}
-
 #[cfg(test)]
 mod tests {
+    use objc2_core_graphics::CGColorSpace;
+
     use super::*;
 
     #[test]
@@ -681,41 +525,6 @@ mod tests {
     }
 
     #[test]
-    fn gif_has_both_frames_and_loops_forever() {
-        let space = CGColorSpace::new_device_rgb();
-        let frame = |gray: f64| {
-            // SAFETY: a null buffer makes Core Graphics allocate it.
-            let context = unsafe {
-                CGBitmapContextCreate(
-                    std::ptr::null_mut(),
-                    6,
-                    4,
-                    8,
-                    0,
-                    space.as_deref(),
-                    CGImageAlphaInfo::PremultipliedLast.0,
-                )
-            }
-            .unwrap();
-            CGContext::set_rgb_fill_color(Some(&context), gray, gray, gray, 1.0);
-            CGContext::fill_rect(Some(&context), CGRect::new(CGPoint::ZERO, CGSize::new(6.0, 4.0)));
-            CGBitmapContextCreateImage(Some(&context)).unwrap()
-        };
-        let (dark, light) = (frame(0.1), frame(0.9));
-        let gif = encode_gif(&[&dark, &light], 1.0).unwrap();
-        // ImageIO writes a GIF87a header, but the loop and delay extensions are in place
-        assert_eq!(&gif[..3], b"GIF");
-        let source = unsafe { CGImageSource::with_data(&CFData::from_bytes(&gif), None) }.unwrap();
-        assert_eq!(unsafe { source.count() }, 2);
-        // NETSCAPE2.0 with zero repeats is an endless loop, as Safari and Preview read it
-        let netscape = gif.windows(11).position(|w| w == b"NETSCAPE2.0").expect("loop extension");
-        assert_eq!(&gif[netscape + 13..netscape + 15], &[0, 0]);
-        // every frame has a delay of 100 hundredths of a second
-        let delays = gif.windows(6).filter(|w| w[..3] == [0x21, 0xf9, 0x04] && w[4..] == [100, 0]).count();
-        assert_eq!(delays, 2);
-    }
-
-    #[test]
     fn write_to_picks_the_format_from_the_extension() {
         let space = CGColorSpace::new_device_rgb();
         // SAFETY: a null buffer makes Core Graphics allocate it.
@@ -739,22 +548,5 @@ mod tests {
         assert_eq!((CGImage::width(Some(&decoded)), scale), (4, 2.0));
         assert!(write_to(&dir.join("a.bmp"), &image, 1.0).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn flat_interface_is_png_and_noise_is_photo() {
-        let interface: Vec<u32> = (0..25_600).map(|i| [0xffffff, 0x1e1e1e, 0x3478f6, 0x888888][i % 4]).collect();
-        assert!(!is_photographic(&interface));
-        // smooth horizontal gradient, one color per column
-        let gradient: Vec<u32> = (0..25_600u32).map(|i| (i % 160) * 0x010101).collect();
-        assert!(!is_photographic(&gradient));
-        let mut seed = 1u32;
-        let noise: Vec<u32> = (0..25_600)
-            .map(|_| {
-                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                seed >> 8
-            })
-            .collect();
-        assert!(is_photographic(&noise));
     }
 }

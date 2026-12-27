@@ -6,9 +6,7 @@
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::ptr::NonNull;
 
-use block2::RcBlock;
 use dispatch2::DispatchQueue;
 use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyObject, ProtocolObject};
@@ -29,7 +27,7 @@ use objc2_core_foundation::{CFBoolean, CFDictionary, CFNumber, CFRetained, CFStr
 use objc2_core_graphics::CGImage;
 use objc2_foundation::{
     NSArray, NSCopying, NSDate, NSDateFormatter, NSDictionary, NSFileManager, NSNotification, NSObject,
-    NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSTimer, NSURL, ns_string,
+    NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSURL, ns_string,
 };
 use objc2_image_io::{
     CGImageSource, kCGImageSourceCreateThumbnailFromImageAlways, kCGImageSourceCreateThumbnailWithTransform,
@@ -38,7 +36,7 @@ use objc2_image_io::{
 
 use crate::library::{self, Entry};
 use crate::settings::{self, Settings};
-use crate::{assets, editor, glass, keys, output, preview, sigv4, upload};
+use crate::{assets, editor, glass, keys, output, preview};
 
 /// Thumbnails are at most this many pixels on the long side.
 const THUMBNAIL_PIXELS: f64 = 520.0;
@@ -47,10 +45,6 @@ const CACHED_THUMBNAILS: usize = 240;
 const SPACING: f64 = 12.0;
 const CAPTION: f64 = 38.0;
 const LIST_ROW: f64 = 56.0;
-
-unsafe extern "C" {
-    fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
-}
 
 thread_local! {
     static BROWSER: RefCell<Option<Retained<Browser>>> = const { RefCell::new(None) };
@@ -230,13 +224,6 @@ define_class!(
             }
         }
 
-        #[unsafe(method(uploadSelected:))]
-        fn upload_selected(&self, _sender: Option<&AnyObject>) {
-            if let Some((image, scale)) = self.selected_image() {
-                upload::upload(self.mtm(), image, scale, None);
-            }
-        }
-
         #[unsafe(method(trashSelected:))]
         fn trash_selected(&self, _sender: Option<&AnyObject>) {
             self.trash();
@@ -266,7 +253,7 @@ define_class!(
         #[unsafe(method(validateToolbarItem:))]
         fn validate_toolbar_item(&self, item: &NSToolbarItem) -> bool {
             match item.itemIdentifier().to_string().as_str() {
-                "open" | "copy" | "reveal" | "upload" | "trash" => self.ivars().selected.get().is_some(),
+                "open" | "copy" | "reveal" | "trash" => self.ivars().selected.get().is_some(),
                 _ => true,
             }
         }
@@ -283,13 +270,7 @@ define_class!(
             if let Some(browser) = BROWSER.take() {
                 RETIRED.set(Some(browser));
                 DispatchQueue::main().exec_async(|| drop(RETIRED.take()));
-                // Thumbnails are freed, but malloc keeps their memory in reserve. A second later
-                // Core Animation releases its copies, and the free memory goes back to the system.
-                let relieve = RcBlock::new(|_timer: NonNull<NSTimer>| {
-                    // SAFETY: null means all malloc zones, the function returns only free memory to the system.
-                    unsafe { malloc_zone_pressure_relief(std::ptr::null_mut(), 0) };
-                });
-                unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(1.0, false, &relieve) };
+                output::relieve_memory_later();
             }
         }
     }
@@ -301,19 +282,16 @@ const VIEW_KEY: &str = "libraryView";
 fn library_toolbar_identifiers() -> Retained<NSArray<NSString>> {
     // SAFETY: system constants are immutable strings that live for the whole process.
     let (space, flexible) = unsafe { (NSToolbarSpaceItemIdentifier, NSToolbarFlexibleSpaceItemIdentifier) };
-    let mut ids = vec![
+    let ids = [
         NSString::from_str("view"),
         space.copy(),
         NSString::from_str("open"),
         NSString::from_str("copy"),
         NSString::from_str("reveal"),
+        NSString::from_str("trash"),
+        flexible.copy(),
+        NSString::from_str("search"),
     ];
-    if settings::upload_enabled() {
-        ids.push(NSString::from_str("upload"));
-    }
-    ids.push(NSString::from_str("trash"));
-    ids.push(flexible.copy());
-    ids.push(NSString::from_str("search"));
     NSArray::from_retained_slice(&ids)
 }
 
@@ -346,7 +324,6 @@ impl Browser {
             "open" => ("Open in Editor", "Open in Editor (↵)", assets::SQUARE_PEN, objc2::sel!(openSelected:)),
             "copy" => ("Copy", "Copy (⌘C)", assets::COPY, objc2::sel!(copySelected:)),
             "reveal" => ("Show in Finder", "Show in Finder", assets::FOLDER_OPEN, objc2::sel!(revealSelected:)),
-            "upload" => ("Upload", "Upload", assets::CLOUD_UPLOAD, objc2::sel!(uploadSelected:)),
             "trash" => ("Move to Trash", "Move to Trash (⌘⌫)", assets::X, objc2::sel!(trashSelected:)),
             _ => return None,
         };
@@ -539,7 +516,7 @@ fn thumbnails_directory() -> PathBuf {
 
 /// Thumbnail file in the cache for this path and modification time.
 fn thumbnail_cache(path: &Path, modified: u64) -> PathBuf {
-    let key = sigv4::hex(&sigv4::sha256(format!("{}|{modified}", path.display()).as_bytes()));
+    let key = library::sha256_hex(format!("{}|{modified}", path.display()).as_bytes());
     thumbnails_directory().join(format!("{}.jpg", &key[..24]))
 }
 
@@ -741,12 +718,8 @@ fn context_menu(mtm: MainThreadMarker, browser: &Browser) -> Retained<NSMenu> {
         ("Open in Editor", sel!(openSelected:)),
         ("Copy", sel!(copySelected:)),
         ("Show in Finder", sel!(revealSelected:)),
-        ("Upload", sel!(uploadSelected:)),
         ("Move to Trash", sel!(trashSelected:)),
-    ]
-    .into_iter()
-    .filter(|(title, _)| *title != "Upload" || settings::upload_enabled())
-    {
+    ] {
         let item = unsafe {
             NSMenuItem::initWithTitle_action_keyEquivalent(
                 NSMenuItem::alloc(mtm),

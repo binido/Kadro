@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use kadro_ipc::json::JsonValue;
 use kadro_ipc::protocol::{
-    DEFAULT_MAX_IMAGE_DIMENSION, DEFAULT_SEARCH_RESULTS, IpcError, MAX_ANNOTATIONS_PER_CALL, MAX_EDIT_DIMENSION,
-    MAX_SEARCH_RESULTS, MAX_TRANSPORT_IMAGE_DIMENSION, error_code,
+    DEFAULT_MAX_IMAGE_DIMENSION, DEFAULT_SEARCH_RESULTS, IpcError, MAX_SEARCH_RESULTS, MAX_TRANSPORT_IMAGE_DIMENSION,
+    error_code,
 };
 use kadro_ipc::security;
 use rmcp::handler::server::router::tool::ToolRouter;
@@ -185,14 +185,7 @@ pub struct RecognizeTextParams {
 /// Parameters for QR and barcode detection via Apple Vision.
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct RecognizeCodesParams {
-    /// Opaque image identifier returned by a capture, edit, or library search tool (`img_...` or `lib_...`).
-    pub image_id: String,
-}
-
-/// Parameters for inspecting image dimensions and metadata.
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
-pub struct GetImageInfoParams {
-    /// Opaque image identifier returned by a capture, edit, or library search tool (`img_...` or `lib_...`).
+    /// Opaque image identifier returned by a capture or library search tool (`img_...` or `lib_...`).
     pub image_id: String,
 }
 
@@ -233,188 +226,6 @@ pub struct GetScreenshotParams {
 #[derive(Debug, Default, Serialize, Deserialize, JsonSchema)]
 pub struct GetStatusParams {}
 
-/// Parameters for cropping an image.
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
-pub struct CropImageParams {
-    /// Opaque image identifier (`img_...` or `lib_...`).
-    pub image_id: String,
-    /// Left offset of the crop rectangle in source pixels (origin at top-left, >= 0).
-    pub x: f64,
-    /// Top offset of the crop rectangle in source pixels (origin at top-left, >= 0).
-    pub y: f64,
-    /// Width of the crop rectangle in source pixels (>= 1).
-    pub width: f64,
-    /// Height of the crop rectangle in source pixels (>= 1).
-    pub height: f64,
-    /// Whether to return the cropped image inline as MCP image content (default: true).
-    #[serde(default)]
-    pub include_image: Option<bool>,
-    /// Maximum longest edge in pixels for the inline MCP image copy (64..=4096, default: 2048).
-    #[serde(default)]
-    pub max_dimension: Option<u32>,
-}
-
-/// Parameters for resizing an image.
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
-pub struct ResizeImageParams {
-    /// Opaque image identifier (`img_...` or `lib_...`).
-    pub image_id: String,
-    /// Target output width in pixels (1..=16384). Provide width, height, or both.
-    #[serde(default)]
-    pub width: Option<u32>,
-    /// Target output height in pixels (1..=16384). Provide width, height, or both.
-    #[serde(default)]
-    pub height: Option<u32>,
-    /// Preserve aspect ratio (default: true). When false, both width and height are required.
-    #[serde(default)]
-    pub keep_aspect_ratio: Option<bool>,
-    /// Whether to return the resized image inline as MCP image content (default: true).
-    #[serde(default)]
-    pub include_image: Option<bool>,
-    /// Maximum longest edge in pixels for the inline MCP image copy (64..=4096, default: 2048).
-    #[serde(default)]
-    pub max_dimension: Option<u32>,
-}
-
-/// Supported visual annotation tools matching Kadro's native editor.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum AnnotationTool {
-    Arrow,
-    Line,
-    Rect,
-    Oval,
-    Pen,
-    Highlighter,
-    Text,
-    Counter,
-    Spotlight,
-    Magnifier,
-}
-
-/// Annotation stroke/text size preset.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum AnnotationSize {
-    S,
-    M,
-    L,
-    Xl,
-}
-
-/// Pixel coordinate point (origin at top-left).
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
-pub struct PointParam {
-    pub x: f64,
-    pub y: f64,
-}
-
-/// Single annotation to draw on top of an image.
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
-pub struct AnnotationSpec {
-    /// Annotation tool to draw.
-    pub tool: AnnotationTool,
-    /// Start or anchor X coordinate in pixels (required for all tools except `pen` and `highlighter`).
-    #[serde(default)]
-    pub x: Option<f64>,
-    /// Start or anchor Y coordinate in pixels (required for all tools except `pen` and `highlighter`).
-    #[serde(default)]
-    pub y: Option<f64>,
-    /// End or opposite-corner X coordinate in pixels (required for two-point shapes: arrow, line, rect, oval, spotlight, magnifier).
-    #[serde(default)]
-    pub x2: Option<f64>,
-    /// End or opposite-corner Y coordinate in pixels (required for two-point shapes: arrow, line, rect, oval, spotlight, magnifier).
-    #[serde(default)]
-    pub y2: Option<f64>,
-    /// Polyline points for `pen` and `highlighter` tools (minimum 2 points).
-    #[serde(default)]
-    pub points: Option<Vec<PointParam>>,
-    /// Text string for the `text` tool.
-    #[serde(default)]
-    pub text: Option<String>,
-    /// Stroke or fill color in `#RRGGBB` hex format (default: `#FF3B30`).
-    #[serde(default)]
-    pub color: Option<String>,
-    /// Size preset (`s`, `m`, `l`, `xl`; default: `m`).
-    #[serde(default)]
-    pub size: Option<AnnotationSize>,
-    /// Optional tool-specific style index (for example arrow: 0=filled, 1=open, 2=both; rect: 0=outline, 1=rounded, 2=filled).
-    #[serde(default)]
-    pub style: Option<usize>,
-}
-
-/// Parameters for drawing annotations on an image.
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
-pub struct AnnotateImageParams {
-    /// Opaque image identifier (`img_...` or `lib_...`).
-    pub image_id: String,
-    /// Ordered list of annotations to render onto the image (1..=200 items).
-    pub annotations: Vec<AnnotationSpec>,
-    /// Whether to return the annotated image inline as MCP image content (default: true).
-    #[serde(default)]
-    pub include_image: Option<bool>,
-    /// Maximum longest edge in pixels for the inline MCP image copy (64..=4096, default: 2048).
-    #[serde(default)]
-    pub max_dimension: Option<u32>,
-}
-
-/// Rectangular pixel region to redact.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
-pub struct RedactRegion {
-    /// Left offset in source pixels.
-    pub x: f64,
-    /// Top offset in source pixels.
-    pub y: f64,
-    /// Width of the region in pixels (>= 1).
-    pub width: f64,
-    /// Height of the region in pixels (>= 1).
-    pub height: f64,
-}
-
-/// Redaction visual style.
-#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum RedactMode {
-    /// Irreversible solid fill using the region's average color (recommended for secrets).
-    #[default]
-    Solid,
-    /// Pixelation blocks (less secure than solid for short text).
-    Pixelate,
-    /// Gaussian blur (less secure than solid for short text).
-    Blur,
-}
-
-/// Strength preset for pixelate and blur redaction modes.
-#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum RedactStrength {
-    Light,
-    Medium,
-    #[default]
-    Strong,
-}
-
-/// Parameters for redacting sensitive regions of an image.
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
-pub struct RedactImageParams {
-    /// Opaque image identifier (`img_...` or `lib_...`).
-    pub image_id: String,
-    /// Rectangular regions to obscure (1..=200 items).
-    pub regions: Vec<RedactRegion>,
-    /// Redaction style (`solid`, `pixelate`, `blur`; default: `solid`).
-    #[serde(default)]
-    pub mode: RedactMode,
-    /// Strength preset for `pixelate` and `blur` modes (default: `strong`).
-    #[serde(default)]
-    pub strength: RedactStrength,
-    /// Whether to return the redacted image inline as MCP image content (default: true).
-    #[serde(default)]
-    pub include_image: Option<bool>,
-    /// Maximum longest edge in pixels for the inline MCP image copy (64..=4096, default: 2048).
-    #[serde(default)]
-    pub max_dimension: Option<u32>,
-}
-
 /// Export image format supported by Kadro.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -422,7 +233,6 @@ pub enum ExportFormat {
     Png,
     Jpeg,
     Heic,
-    Auto,
 }
 
 /// Parameters for exporting an image into Kadro's configured screenshots folder.
@@ -430,7 +240,7 @@ pub enum ExportFormat {
 pub struct SaveImageParams {
     /// Opaque image identifier (`img_...` or `lib_...`).
     pub image_id: String,
-    /// Target format (`png`, `jpeg`, `heic`, or `auto`). Defaults to Kadro's configured save format.
+    /// Target format (`png`, `jpeg`, or `heic`). Defaults to Kadro's configured save format.
     #[serde(default)]
     pub format: Option<ExportFormat>,
     /// Optional plain file name without extension or directory separators. Files are always written inside Kadro's configured screenshots folder without overwriting existing files.
@@ -444,27 +254,11 @@ pub struct SaveImageParams {
     pub add_to_library: Option<bool>,
 }
 
-/// Parameters for uploading an image to Kadro's configured S3-compatible storage (always asks explicit user confirmation).
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
-pub struct UploadImageParams {
-    /// Opaque image identifier (`img_...` or `lib_...`).
-    pub image_id: String,
-    /// Optional image format override (`png`, `jpeg`, `heic`, or `auto`).
-    #[serde(default)]
-    pub format: Option<ExportFormat>,
-    /// Downscale Retina screenshots to 1x before uploading (defaults to Kadro's setting).
-    #[serde(default)]
-    pub downscale_retina: Option<bool>,
-    /// Timeout in seconds while waiting for user confirmation and S3 upload (5..=300, default: 60).
-    #[serde(default)]
-    pub timeout_seconds: Option<u64>,
-}
-
 #[tool_router]
 impl KadroMcpServer {
     #[tool(
         name = "get_status",
-        description = "Check whether Kadro is running, whether MCP integration is enabled, and the status of macOS Screen Recording, Accessibility, library, and upload capabilities without exposing secrets.",
+        description = "Check whether Kadro is running, whether MCP integration is enabled, and the status of macOS Screen Recording, Accessibility, and library capabilities.",
         annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
     pub async fn get_status(
@@ -602,7 +396,7 @@ impl KadroMcpServer {
 
     #[tool(
         name = "recognize_text",
-        description = "Run offline Apple Vision OCR on a captured, edited, or library image identified by image_id. Returns joined text and individual text lines.",
+        description = "Run offline Apple Vision OCR on a captured or library image identified by image_id. Returns joined text and individual text lines.",
         annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
     pub async fn recognize_text(
@@ -635,27 +429,6 @@ impl KadroMcpServer {
         let ipc_params = serde_to_ipc(&serde_json::to_value(&params).unwrap_or_else(|_| json!({})));
         match self
             .call_ipc("recognize_codes", ipc_params, Duration::from_secs(DEFAULT_OPERATION_TIMEOUT_SECS), &context)
-            .await
-        {
-            Ok(val) => Ok(CallToolResult::structured(ipc_to_serde(&val))),
-            Err(err) => Ok(ipc_error_result(&err)),
-        }
-    }
-
-    #[tool(
-        name = "get_image_info",
-        description = "Return dimensions, Retina scale, DPI, file format, color model, alpha flag, and byte size for an image identified by image_id.",
-        annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = false)
-    )]
-    pub async fn get_image_info(
-        &self,
-        Parameters(params): Parameters<GetImageInfoParams>,
-        context: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, McpError> {
-        validate_image_id(&params.image_id)?;
-        let ipc_params = serde_to_ipc(&serde_json::to_value(&params).unwrap_or_else(|_| json!({})));
-        match self
-            .call_ipc("get_image_info", ipc_params, Duration::from_secs(DEFAULT_OPERATION_TIMEOUT_SECS), &context)
             .await
         {
             Ok(val) => Ok(CallToolResult::structured(ipc_to_serde(&val))),
@@ -719,156 +492,8 @@ impl KadroMcpServer {
     }
 
     #[tool(
-        name = "crop_image",
-        description = "Crop an image to a pixel rectangle using Kadro's document engine. Produces a new session image_id without modifying the source image.",
-        annotations(read_only_hint = false, destructive_hint = false, open_world_hint = false)
-    )]
-    pub async fn crop_image(
-        &self,
-        Parameters(params): Parameters<CropImageParams>,
-        context: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, McpError> {
-        validate_image_id(&params.image_id)?;
-        if !params.x.is_finite()
-            || !params.y.is_finite()
-            || !params.width.is_finite()
-            || !params.height.is_finite()
-            || params.x < 0.0
-            || params.y < 0.0
-            || params.width < 1.0
-            || params.height < 1.0
-        {
-            return Err(McpError::invalid_params(
-                "x and y must be finite numbers >= 0, and width and height must be finite numbers >= 1",
-                None,
-            ));
-        }
-        validate_max_dimension(params.max_dimension)?;
-        let ipc_params = serde_to_ipc(&serde_json::to_value(&params).unwrap_or_else(|_| json!({})));
-        match self
-            .call_ipc("crop_image", ipc_params, Duration::from_secs(DEFAULT_OPERATION_TIMEOUT_SECS), &context)
-            .await
-        {
-            Ok(val) => Ok(image_or_metadata_result(&val)),
-            Err(err) => Ok(ipc_error_result(&err)),
-        }
-    }
-
-    #[tool(
-        name = "resize_image",
-        description = "Resize an image to target pixel dimensions using Kadro's high-quality Core Graphics renderer. Produces a new session image_id.",
-        annotations(read_only_hint = false, destructive_hint = false, open_world_hint = false)
-    )]
-    pub async fn resize_image(
-        &self,
-        Parameters(params): Parameters<ResizeImageParams>,
-        context: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, McpError> {
-        validate_image_id(&params.image_id)?;
-        let keep_aspect = params.keep_aspect_ratio.unwrap_or(true);
-        if params.width.is_none() && params.height.is_none() {
-            return Err(McpError::invalid_params("at least one of width or height must be provided", None));
-        }
-        if !keep_aspect && (params.width.is_none() || params.height.is_none()) {
-            return Err(McpError::invalid_params(
-                "both width and height are required when keep_aspect_ratio is false",
-                None,
-            ));
-        }
-        for (name, val) in [("width", params.width), ("height", params.height)] {
-            if let Some(dim) = val
-                && (dim == 0 || dim > MAX_EDIT_DIMENSION)
-            {
-                return Err(McpError::invalid_params(
-                    format!("{name} must be between 1 and {MAX_EDIT_DIMENSION}"),
-                    None,
-                ));
-            }
-        }
-        validate_max_dimension(params.max_dimension)?;
-        let ipc_params = serde_to_ipc(&serde_json::to_value(&params).unwrap_or_else(|_| json!({})));
-        match self
-            .call_ipc("resize_image", ipc_params, Duration::from_secs(DEFAULT_OPERATION_TIMEOUT_SECS), &context)
-            .await
-        {
-            Ok(val) => Ok(image_or_metadata_result(&val)),
-            Err(err) => Ok(ipc_error_result(&err)),
-        }
-    }
-
-    #[tool(
-        name = "annotate_image",
-        description = "Draw Kadro annotations (arrows, lines, rectangles, ovals, pen, highlighter, text, numbered counters, spotlight, magnifier) on an image. Produces a new session image_id.",
-        annotations(read_only_hint = false, destructive_hint = false, open_world_hint = false)
-    )]
-    pub async fn annotate_image(
-        &self,
-        Parameters(params): Parameters<AnnotateImageParams>,
-        context: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, McpError> {
-        validate_image_id(&params.image_id)?;
-        if params.annotations.is_empty() || params.annotations.len() > MAX_ANNOTATIONS_PER_CALL {
-            return Err(McpError::invalid_params(
-                format!("annotations must contain between 1 and {MAX_ANNOTATIONS_PER_CALL} items"),
-                None,
-            ));
-        }
-        validate_max_dimension(params.max_dimension)?;
-        let ipc_params = serde_to_ipc(&serde_json::to_value(&params).unwrap_or_else(|_| json!({})));
-        match self
-            .call_ipc("annotate_image", ipc_params, Duration::from_secs(DEFAULT_OPERATION_TIMEOUT_SECS), &context)
-            .await
-        {
-            Ok(val) => Ok(image_or_metadata_result(&val)),
-            Err(err) => Ok(ipc_error_result(&err)),
-        }
-    }
-
-    #[tool(
-        name = "redact_image",
-        description = "Redact one or more rectangular regions on an image using solid fill (default, irreversible), pixelation, or Gaussian blur. Produces a new session image_id.",
-        annotations(read_only_hint = false, destructive_hint = false, open_world_hint = false)
-    )]
-    pub async fn redact_image(
-        &self,
-        Parameters(params): Parameters<RedactImageParams>,
-        context: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, McpError> {
-        validate_image_id(&params.image_id)?;
-        if params.regions.is_empty() || params.regions.len() > MAX_ANNOTATIONS_PER_CALL {
-            return Err(McpError::invalid_params(
-                format!("regions must contain between 1 and {MAX_ANNOTATIONS_PER_CALL} items"),
-                None,
-            ));
-        }
-        for region in &params.regions {
-            if !region.x.is_finite()
-                || !region.y.is_finite()
-                || !region.width.is_finite()
-                || !region.height.is_finite()
-                || region.width < 1.0
-                || region.height < 1.0
-            {
-                return Err(McpError::invalid_params(
-                    "every redaction region requires finite coordinates and width/height >= 1",
-                    None,
-                ));
-            }
-        }
-        validate_max_dimension(params.max_dimension)?;
-        let ipc_params = serde_to_ipc(&serde_json::to_value(&params).unwrap_or_else(|_| json!({})));
-        match self
-            .call_ipc("redact_image", ipc_params, Duration::from_secs(DEFAULT_OPERATION_TIMEOUT_SECS), &context)
-            .await
-        {
-            Ok(val) => Ok(image_or_metadata_result(&val)),
-            Err(err) => Ok(ipc_error_result(&err)),
-        }
-    }
-
-    #[tool(
         name = "save_image",
-        description = "Export an image identified by image_id to PNG, JPEG, HEIC, or Auto format inside Kadro's configured screenshots folder. Never writes outside the screenshots folder or through symlinks.",
+        description = "Export an image identified by image_id to PNG, JPEG, or HEIC inside Kadro's configured screenshots folder. Never writes outside the screenshots folder or through symlinks.",
         annotations(read_only_hint = false, destructive_hint = false, open_world_hint = false)
     )]
     pub async fn save_image(
@@ -889,25 +514,6 @@ impl KadroMcpServer {
             Err(err) => Ok(ipc_error_result(&err)),
         }
     }
-
-    #[tool(
-        name = "upload_image",
-        description = "Upload an image identified by image_id to Kadro's configured S3-compatible storage. Always prompts the user in Kadro for explicit confirmation before uploading and never exposes Keychain credentials.",
-        annotations(read_only_hint = false, destructive_hint = false, open_world_hint = true)
-    )]
-    pub async fn upload_image(
-        &self,
-        Parameters(params): Parameters<UploadImageParams>,
-        context: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, McpError> {
-        validate_image_id(&params.image_id)?;
-        let timeout = resolve_timeout(params.timeout_seconds, DEFAULT_OPERATION_TIMEOUT_SECS)?;
-        let ipc_params = serde_to_ipc(&serde_json::to_value(&params).unwrap_or_else(|_| json!({})));
-        match self.call_ipc("upload_image", ipc_params, timeout, &context).await {
-            Ok(val) => Ok(CallToolResult::structured(ipc_to_serde(&val))),
-            Err(err) => Ok(ipc_error_result(&err)),
-        }
-    }
 }
 
 #[tool_handler]
@@ -916,7 +522,7 @@ impl ServerHandler for KadroMcpServer {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("kadro-mcp", env!("CARGO_PKG_VERSION")))
             .with_instructions(
-                "Local MCP adapter for Kadro on macOS. Requires Kadro.app to be running with MCP integration enabled in Settings -> General -> Advanced. All image operations reference opaque image_id handles returned by capture, edit, or search_library tools rather than arbitrary filesystem paths.",
+                "Local MCP adapter for Kadro on macOS. Requires Kadro.app to be running with MCP integration enabled in Settings -> General -> Advanced. All image operations reference opaque image_id handles returned by capture or search_library tools rather than arbitrary filesystem paths.",
             )
     }
 

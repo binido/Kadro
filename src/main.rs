@@ -15,7 +15,6 @@ mod glass;
 mod hotkeys;
 mod keys;
 mod library;
-mod links;
 mod mcp;
 mod mcp_ops;
 mod measure;
@@ -28,10 +27,7 @@ mod preview;
 mod recognize;
 mod scroll;
 mod settings;
-mod sigv4;
 mod stitch;
-mod updates;
-mod upload;
 
 use std::cell::OnceCell;
 
@@ -39,8 +35,8 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject, Sel};
 use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSCellImagePosition, NSEvent,
-    NSEventModifierFlags, NSMenu, NSMenuDelegate, NSMenuItem, NSStatusBar, NSStatusItem, NSVariableStatusItemLength,
+    NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSCellImagePosition, NSEventModifierFlags,
+    NSMenu, NSMenuDelegate, NSMenuItem, NSStatusBar, NSStatusItem, NSVariableStatusItemLength,
 };
 use objc2_foundation::{NSArray, NSNotification, NSObject, NSObjectProtocol, NSString, NSURL, ns_string};
 
@@ -49,27 +45,6 @@ use hotkeys::Action;
 thread_local! {
     // The icon disappears from the menu bar as soon as NSStatusItem is released.
     static STATUS_ITEM: OnceCell<Retained<NSStatusItem>> = const { OnceCell::new() };
-    // Icon menu. The Show Kadro Menu shortcut shows it at the cursor even if the icon is hidden.
-    static MENU: OnceCell<Retained<NSMenu>> = const { OnceCell::new() };
-}
-
-/// Shows or hides the menu bar icon.
-pub fn set_icon_visible(visible: bool) {
-    STATUS_ITEM.with(|item| {
-        if let Some(item) = item.get() {
-            item.setVisible(visible);
-        }
-    });
-}
-
-/// Opens the Kadro menu at the cursor.
-pub fn show_menu(mtm: MainThreadMarker) {
-    MENU.with(|menu| {
-        if let Some(menu) = menu.get() {
-            NSApplication::sharedApplication(mtm).activate();
-            menu.popUpMenuPositioningItem_atLocation_inView(None, NSEvent::mouseLocation(), None);
-        }
-    });
 }
 
 /// Shows countdown seconds next to the menu bar icon, None removes them.
@@ -98,21 +73,17 @@ define_class!(
             if settings::Settings::load().mcp_enabled {
                 mcp::start();
             }
-            updates::check_on_launch();
             // Otherwise text of screenshots deleted in Finder stays in the index until the library window opens.
             if library::exists() {
                 output::in_background(library::prune);
             }
         }
 
-        // Images opened with Kadro from Finder or dropped on its icon, and kadro:// links.
+        // Images opened with Kadro from Finder or dropped on its icon.
         #[unsafe(method(application:openURLs:))]
         fn open_urls(&self, _application: &NSApplication, urls: &NSArray<NSURL>) {
             for url in urls {
-                if url.scheme().is_some_and(|scheme| scheme.to_string() == links::SCHEME) {
-                    let text = url.absoluteString().map(|s| s.to_string()).unwrap_or_default();
-                    links::handle(self.mtm(), &text);
-                } else if let Some(path) = url.path() {
+                if let Some(path) = url.path() {
                     editor::open_file(self.mtm(), std::path::Path::new(&path.to_string()));
                 }
             }
@@ -124,7 +95,7 @@ define_class!(
             pin::forget_last();
         }
 
-        // Launching Kadro again while it runs opens settings, which is the way in when the icon is hidden.
+        // Launching Kadro again while it runs opens settings.
         #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
         fn should_handle_reopen(&self, _application: &NSApplication, _visible: bool) -> bool {
             prefs::show(self.mtm());
@@ -169,11 +140,6 @@ define_class!(
             prefs::show(self.mtm());
         }
 
-        #[unsafe(method(checkForUpdates:))]
-        fn check_for_updates(&self, _sender: Option<&AnyObject>) {
-            updates::check(true);
-        }
-
         #[unsafe(method(openFile:))]
         fn open_file(&self, _sender: Option<&AnyObject>) {
             editor::choose_file(self.mtm());
@@ -216,14 +182,12 @@ impl AppDelegate {
             self.add_action(&more, action);
         }
         more.addItem(&NSMenuItem::separatorItem(mtm));
-        for action in [Action::PinLast, Action::EditLast, Action::UploadLast] {
+        for action in [Action::PinLast, Action::EditLast] {
             self.add_action(&more, action);
         }
         more.addItem(&NSMenuItem::separatorItem(mtm));
         self.add_item(&more, "Open File…", sel!(openFile:), "o", assets::FOLDER_OPEN);
         self.add_item(&more, "Open from Clipboard", sel!(openClipboard:), "", assets::CLIPBOARD_PASTE);
-        more.addItem(&NSMenuItem::separatorItem(mtm));
-        self.add_item(&more, "Check for Updates…", sel!(checkForUpdates:), "", assets::REPEAT);
         let more_item = unsafe { menu.addItemWithTitle_action_keyEquivalent(ns_string!("More"), None, ns_string!("")) };
         more_item.setImage(assets::icon(assets::ELLIPSIS, 16.0).as_deref());
         more_item.setSubmenu(Some(&more));
@@ -239,12 +203,8 @@ impl AppDelegate {
             )
         };
         item.setMenu(Some(&menu));
-        item.setVisible(!settings::Settings::load().hide_icon);
         STATUS_ITEM.with(|slot| {
             let _ = slot.set(item);
-        });
-        MENU.with(|slot| {
-            let _ = slot.set(menu);
         });
     }
 
@@ -281,9 +241,7 @@ fn action_icon(action: Action) -> &'static [u8] {
         Action::EditLast => assets::SQUARE_PEN,
         Action::RecognizeText => assets::SCAN_TEXT,
         Action::ScrollCapture => assets::SCROLL,
-        Action::UploadLast => assets::CLOUD_UPLOAD,
         Action::OpenLibrary => assets::LIBRARY,
-        Action::ShowMenu => assets::KADRO,
     }
 }
 

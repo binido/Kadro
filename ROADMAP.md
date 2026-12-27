@@ -305,7 +305,7 @@ Done when: every item in this section is fixed and checked by hand.
 ## Optional MCP integration (`kadro-mcp`)
 
 **Goal:** let external AI agents (Codex, Claude Code, OpenCode) use Kadro's local capture, OCR,
-library, editing and upload capabilities without adding background load or SDK dependencies to `Kadro.app`.
+library and export capabilities without adding background load or SDK dependencies to `Kadro.app`.
 
 Features:
 
@@ -315,10 +315,9 @@ Features:
   directory, off by default with zero threads or sockets until enabled in Settings → General → Advanced.
 - **Explicit client authorization and per-operation prompts:** kernel peer UID/PID/path and parent
   process inspection, per-client approval and revocation, confirmation alerts for non-interactive
-  captures, library access and S3 uploads, and opaque `image_id` handles preventing arbitrary
-  filesystem access.
-- **17 typed tools** reusing Kadro's capture, Apple Vision OCR/QR, library index, Core Graphics /
-  AppKit document rendering, confined export and S3 SigV4 upload engines.
+  captures and library access, and opaque `image_id` handles preventing arbitrary filesystem access.
+- **11 typed tools** reusing Kadro's capture, Apple Vision OCR/QR, library index and confined
+  export engines.
 
 ## 1.0 — Complete release
 

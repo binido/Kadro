@@ -59,8 +59,8 @@ or signing credentials. Automatic scrolling also requires Accessibility permissi
 | Capture and selection | `src/capture.rs`, `src/overlay.rs`, `src/scroll.rs`, `src/stitch.rs` |
 | Editor and drawing | `src/editor.rs`, `src/document.rs`, `src/annotation.rs`, `src/paint.rs`, `src/backdrop.rs` |
 | Saving, preview, pins and library | `src/output.rs`, `src/preview.rs`, `src/pin.rs`, `src/library.rs`, `src/browser.rs` |
-| OCR, uploads, automation and updates | `src/recognize.rs`, `src/upload.rs`, `src/sigv4.rs`, `src/links.rs`, `src/updates.rs` |
-| Shared helpers | `src/assets.rs` (font, icons), `src/bridge.rs` (CF/NS casts), `src/geometry.rs`, `src/keys.rs`, `src/measure.rs` |
+| OCR and MCP IPC | `src/recognize.rs`, `src/mcp.rs`, `src/mcp_ops.rs`, `crates/kadro-ipc`, `crates/kadro-mcp` |
+| Shared helpers | `src/assets.rs` (font, icons), `src/bridge.rs` (CF/NS casts), `src/geometry.rs`, `src/glass.rs`, `src/keys.rs`, `src/measure.rs` |
 
 Kadro uses Rust with AppKit and Apple frameworks through `objc2`. Keep the interface native;
 reuse the existing controls, icons and helpers. Avoid new dependencies or abstractions for work
@@ -81,8 +81,7 @@ is the quickest way to find your place.
 - Image sizes are in pixels, UI sizes in points; the screenshot scale converts between them.
 - A `ponytail:` comment marks a known, deliberate shortcut and names its limit. Fixing one is a
   welcome contribution.
-- Settings live in `NSUserDefaults` through `src/settings.rs`; secrets go to the Keychain, never
-  to defaults or files.
+- Settings live in `NSUserDefaults` through `src/settings.rs`.
 
 ## Add a menu action or shortcut
 
@@ -92,9 +91,6 @@ Actions are listed once in `Action` in `src/hotkeys.rs`. To add one:
    settings rows; the first seven are capture actions in the Shortcuts tab (`src/prefs.rs`).
 2. Fill in `title`, `run`, `defaults_key` and `default_shortcut` (usually `None`).
 3. Give it an icon in `src/main.rs` and place it in the menu built there.
-4. If it should be reachable from `kadro://` links, add it to `ROUTES` in `src/links.rs` and
-   to the link table in [docs/guide.md](docs/guide.md). An action that captures or uploads without
-   a selection step also goes into `Command::is_silent`, so a link always asks before running it.
 
 ## Check your change
 

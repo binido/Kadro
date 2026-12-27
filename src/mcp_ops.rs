@@ -1,5 +1,4 @@
-//! Implementation of MCP tool operations on top of Kadro's capture, OCR, library,
-//! document rendering, export and upload modules.
+//! Implementation of MCP tool operations on top of Kadro's capture, OCR, library and export modules.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -16,21 +15,17 @@ use objc2_foundation::{NSDate, NSDateFormatter, ns_string};
 use kadro_ipc::base64;
 use kadro_ipc::json::JsonValue;
 use kadro_ipc::protocol::{
-    DEFAULT_MAX_IMAGE_DIMENSION, DEFAULT_SEARCH_RESULTS, IpcError, MAX_ANNOTATIONS_PER_CALL, MAX_EDIT_DIMENSION,
-    MAX_IMAGE_FILE_BYTES, MAX_SEARCH_RESULTS, MAX_TEXT_EXCERPT_CHARS, MAX_TRANSPORT_IMAGE_BYTES,
-    MAX_TRANSPORT_IMAGE_DIMENSION, Request, Response, error_code,
+    DEFAULT_MAX_IMAGE_DIMENSION, DEFAULT_SEARCH_RESULTS, IpcError, MAX_IMAGE_FILE_BYTES, MAX_SEARCH_RESULTS,
+    MAX_TEXT_EXCERPT_CHARS, MAX_TRANSPORT_IMAGE_BYTES, MAX_TRANSPORT_IMAGE_DIMENSION, Request, Response, error_code,
 };
 use kadro_ipc::security;
 
-use crate::annotation::{Annotation, Color, Point, SOLID_PIXELATE, Size, Tool};
 use crate::capture;
-use crate::document::{self, Doc, PixelRect, State};
 use crate::library;
 use crate::mcp::{ClientSession, LibraryAccessDecision, McpServer};
 use crate::output;
 use crate::recognize;
-use crate::settings::{self, Choice, Format, LinkKind, Settings};
-use crate::sigv4;
+use crate::settings::{Choice, Format, Settings};
 
 /// Maximum session images kept on disk per client session.
 const MAX_SESSION_IMAGES: usize = 64;
@@ -148,7 +143,6 @@ pub struct ResolvedImage {
     pub id: String,
     pub path: PathBuf,
     pub bytes: Vec<u8>,
-    pub from_library: bool,
     pub modified: Option<u64>,
 }
 
@@ -163,15 +157,9 @@ pub fn dispatch(server: &McpServer, session: &ClientSession, req: &Request, canc
         "capture_repeat" => op_capture_repeat(server, session, &req.params, cancel),
         "recognize_text" => op_recognize_text(server, session, &req.params, cancel),
         "recognize_codes" => op_recognize_codes(server, session, &req.params, cancel),
-        "get_image_info" => op_get_image_info(server, session, &req.params, cancel),
         "search_library" => op_search_library(server, session, &req.params, cancel),
         "get_screenshot" => op_get_screenshot(server, session, &req.params, cancel),
-        "crop_image" => op_crop_image(server, session, &req.params, cancel),
-        "resize_image" => op_resize_image(server, session, &req.params, cancel),
-        "annotate_image" => op_annotate_image(server, session, &req.params, cancel),
-        "redact_image" => op_redact_image(server, session, &req.params, cancel),
         "save_image" => op_save_image(server, session, &req.params, cancel),
-        "upload_image" => op_upload_image(server, session, &req.params, cancel),
         other => Err(IpcError::new(error_code::INVALID_PARAMS, format!("Unknown IPC method '{other}'"))),
     };
     match result {
@@ -183,7 +171,7 @@ pub fn dispatch(server: &McpServer, session: &ClientSession, req: &Request, canc
 /// Stable opaque library identifier derived from the canonical file path.
 pub fn library_id_for_path(path: &Path) -> String {
     let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    let digest = sigv4::hex(&sigv4::sha256(canonical.to_string_lossy().as_bytes()));
+    let digest = library::sha256_hex(canonical.to_string_lossy().as_bytes());
     format!("lib_{}", &digest[..16])
 }
 
@@ -208,8 +196,6 @@ fn op_get_status(server: &McpServer, session: &ClientSession) -> Result<JsonValu
             "capabilities",
             JsonValue::object(vec![
                 ("library_enabled", JsonValue::Bool(delegate.library_enabled())),
-                ("upload_enabled", JsonValue::Bool(delegate.upload_enabled())),
-                ("upload_configured", JsonValue::Bool(delegate.upload_storage().is_configured())),
                 ("has_last_region", JsonValue::Bool(delegate.has_last_area())),
             ]),
         ),
@@ -375,51 +361,6 @@ fn op_recognize_codes(
     ]))
 }
 
-fn op_get_image_info(
-    server: &McpServer,
-    session: &ClientSession,
-    params: &JsonValue,
-    cancel: &AtomicBool,
-) -> Result<JsonValue, IpcError> {
-    let image_id = require_image_id(params)?;
-    let resolved = resolve_image(server, session, image_id, "inspect a library screenshot", cancel)?;
-    let info = output::inspect_image(&resolved.bytes)
-        .ok_or_else(|| IpcError::new(error_code::INVALID_PARAMS, "Failed to decode image metadata"))?;
-
-    let mut fields = vec![
-        ("image_id", JsonValue::from(resolved.id.as_str())),
-        ("width", JsonValue::from(info.width)),
-        ("height", JsonValue::from(info.height)),
-        ("scale", JsonValue::from(info.scale)),
-        ("has_alpha", JsonValue::Bool(info.has_alpha)),
-        ("byte_size", JsonValue::from(info.byte_size)),
-        ("source", JsonValue::from(if resolved.from_library { "library" } else { "session" })),
-    ];
-    if let Some(format) = info.format {
-        fields.push(("format", JsonValue::from(format)));
-    }
-    if let Some(uti) = info.uti {
-        fields.push(("uti", JsonValue::from(uti)));
-    }
-    if let Some(dpi_x) = info.dpi_x {
-        fields.push(("dpi_x", JsonValue::from(dpi_x)));
-    }
-    if let Some(dpi_y) = info.dpi_y {
-        fields.push(("dpi_y", JsonValue::from(dpi_y)));
-    }
-    if let Some(color_model) = info.color_model {
-        fields.push(("color_model", JsonValue::from(color_model)));
-    }
-    if resolved.from_library {
-        fields.push(("path", JsonValue::from(resolved.path.to_string_lossy().as_ref())));
-    }
-    if let Some(modified) = resolved.modified {
-        fields.push(("modified_unix", JsonValue::from(modified)));
-        fields.push(("modified_date", JsonValue::from(format_date(modified))));
-    }
-    Ok(JsonValue::object(fields))
-}
-
 fn op_search_library(
     server: &McpServer,
     session: &ClientSession,
@@ -535,7 +476,6 @@ fn op_get_screenshot(
     let resolved = resolve_image(server, session, id, "retrieve a screenshot from the library", cancel)?;
     let (image, scale) = output::decode(&resolved.bytes)
         .ok_or_else(|| IpcError::new(error_code::INTERNAL_ERROR, "Failed to decode library screenshot"))?;
-    let info = output::inspect_image(&resolved.bytes);
     let mut fields = vec![
         ("id", JsonValue::from(resolved.id.as_str())),
         ("image_id", JsonValue::from(resolved.id.as_str())),
@@ -544,7 +484,7 @@ fn op_get_screenshot(
         ("height", JsonValue::from(CGImage::height(Some(&image)))),
         ("scale", JsonValue::from(scale)),
     ];
-    if let Some(format) = info.as_ref().and_then(|i| i.format.as_deref()) {
+    if let Some(format) = format_from_path(&resolved.path) {
         fields.push(("format", JsonValue::from(format)));
     }
     if let Some(modified) = resolved.modified {
@@ -558,176 +498,6 @@ fn op_get_screenshot(
     Ok(JsonValue::object(fields))
 }
 
-fn op_crop_image(
-    server: &McpServer,
-    session: &ClientSession,
-    params: &JsonValue,
-    cancel: &AtomicBool,
-) -> Result<JsonValue, IpcError> {
-    let image_id = require_image_id(params)?;
-    let x = require_finite_f64(params, "x")?;
-    let y = require_finite_f64(params, "y")?;
-    let width = require_finite_f64(params, "width")?;
-    let height = require_finite_f64(params, "height")?;
-    if x < 0.0 || y < 0.0 || width < 1.0 || height < 1.0 {
-        return Err(IpcError::new(
-            error_code::INVALID_PARAMS,
-            "x and y must be >= 0 and width and height must be >= 1 pixel",
-        ));
-    }
-    let include_image = params.get_bool("include_image").unwrap_or(true);
-    let max_dimension = parse_max_dimension(params)?;
-
-    let resolved = resolve_image(server, session, image_id, "crop a library screenshot", cancel)?;
-    let (image, scale) = decode_resolved(&resolved)?;
-    let (orig_w, orig_h) = (CGImage::width(Some(&image)) as f64, CGImage::height(Some(&image)) as f64);
-    if x >= orig_w || y >= orig_h {
-        return Err(IpcError::new(
-            error_code::INVALID_PARAMS,
-            format!("crop origin ({x}, {y}) is outside image bounds ({orig_w}x{orig_h})"),
-        ));
-    }
-    let state = State::original(orig_w, orig_h).cropped(PixelRect::new(x, y, width, height));
-    let doc = Doc { state, annotations: Vec::new(), base: 0, backdrop: None };
-    let cropped = document::render(std::slice::from_ref(&image), &doc, None, scale)
-        .ok_or_else(|| IpcError::new(error_code::INTERNAL_ERROR, "Failed to crop image"))?;
-    store_and_format_edit(session, &cropped, scale, include_image, max_dimension)
-}
-
-fn op_resize_image(
-    server: &McpServer,
-    session: &ClientSession,
-    params: &JsonValue,
-    cancel: &AtomicBool,
-) -> Result<JsonValue, IpcError> {
-    let image_id = require_image_id(params)?;
-    let req_width = parse_optional_edit_dim(params, "width")?;
-    let req_height = parse_optional_edit_dim(params, "height")?;
-    let keep_aspect = params.get_bool("keep_aspect_ratio").unwrap_or(true);
-    if req_width.is_none() && req_height.is_none() {
-        return Err(IpcError::new(error_code::INVALID_PARAMS, "at least one of width or height is required"));
-    }
-    if !keep_aspect && (req_width.is_none() || req_height.is_none()) {
-        return Err(IpcError::new(
-            error_code::INVALID_PARAMS,
-            "both width and height are required when keep_aspect_ratio is false",
-        ));
-    }
-    let include_image = params.get_bool("include_image").unwrap_or(true);
-    let max_dimension = parse_max_dimension(params)?;
-
-    let resolved = resolve_image(server, session, image_id, "resize a library screenshot", cancel)?;
-    let (image, scale) = decode_resolved(&resolved)?;
-    let (orig_w, orig_h) = (CGImage::width(Some(&image)) as f64, CGImage::height(Some(&image)) as f64);
-    let state = compute_resize_state(orig_w, orig_h, req_width, req_height, keep_aspect)?;
-    let doc = Doc { state, annotations: Vec::new(), base: 0, backdrop: None };
-    let resized = document::render(std::slice::from_ref(&image), &doc, None, scale)
-        .ok_or_else(|| IpcError::new(error_code::INTERNAL_ERROR, "Failed to resize image"))?;
-    store_and_format_edit(session, &resized, scale, include_image, max_dimension)
-}
-
-fn op_annotate_image(
-    server: &McpServer,
-    session: &ClientSession,
-    params: &JsonValue,
-    cancel: &AtomicBool,
-) -> Result<JsonValue, IpcError> {
-    let image_id = require_image_id(params)?;
-    let specs = params
-        .get("annotations")
-        .and_then(JsonValue::as_array)
-        .filter(|items| !items.is_empty())
-        .ok_or_else(|| IpcError::new(error_code::INVALID_PARAMS, "annotations must be a non-empty array"))?;
-    if specs.len() > MAX_ANNOTATIONS_PER_CALL {
-        return Err(IpcError::new(
-            error_code::INVALID_PARAMS,
-            format!("annotations supports at most {MAX_ANNOTATIONS_PER_CALL} items per call"),
-        ));
-    }
-    let annotations: Vec<Annotation> = specs.iter().map(parse_annotation).collect::<Result<_, _>>()?;
-    let include_image = params.get_bool("include_image").unwrap_or(true);
-    let max_dimension = parse_max_dimension(params)?;
-
-    let resolved = resolve_image(server, session, image_id, "annotate a library screenshot", cancel)?;
-    let (image, scale) = decode_resolved(&resolved)?;
-    let (orig_w, orig_h) = (CGImage::width(Some(&image)) as f64, CGImage::height(Some(&image)) as f64);
-    let doc = Doc { state: State::original(orig_w, orig_h), annotations, base: 0, backdrop: None };
-    let rendered = render_with_paint(server, image, doc, scale)?;
-    store_and_format_edit(session, &rendered, scale, include_image, max_dimension)
-}
-
-fn op_redact_image(
-    server: &McpServer,
-    session: &ClientSession,
-    params: &JsonValue,
-    cancel: &AtomicBool,
-) -> Result<JsonValue, IpcError> {
-    let image_id = require_image_id(params)?;
-    let regions = params
-        .get("regions")
-        .and_then(JsonValue::as_array)
-        .filter(|items| !items.is_empty())
-        .ok_or_else(|| IpcError::new(error_code::INVALID_PARAMS, "regions must be a non-empty array"))?;
-    if regions.len() > MAX_ANNOTATIONS_PER_CALL {
-        return Err(IpcError::new(
-            error_code::INVALID_PARAMS,
-            format!("regions supports at most {MAX_ANNOTATIONS_PER_CALL} items per call"),
-        ));
-    }
-    let mode = params.get_str("mode").unwrap_or("solid");
-    let strength = params.get_str("strength").unwrap_or("strong");
-    let strength_idx = match strength {
-        "light" => 0,
-        "medium" => 1,
-        "strong" => 2,
-        other => {
-            return Err(IpcError::new(
-                error_code::INVALID_PARAMS,
-                format!("strength must be 'light', 'medium' or 'strong', got '{other}'"),
-            ));
-        }
-    };
-    let (tool, style) = match mode {
-        // Solid pixelate fills each region with a single flat color so redacted text cannot be recovered.
-        "solid" => (Tool::Pixelate, SOLID_PIXELATE),
-        "pixelate" => (Tool::Pixelate, strength_idx),
-        "blur" => (Tool::Blur, strength_idx),
-        other => {
-            return Err(IpcError::new(
-                error_code::INVALID_PARAMS,
-                format!("mode must be 'solid', 'pixelate' or 'blur', got '{other}'"),
-            ));
-        }
-    };
-
-    let mut annotations = Vec::with_capacity(regions.len());
-    for region in regions {
-        let x = require_finite_f64(region, "x")?;
-        let y = require_finite_f64(region, "y")?;
-        let w = require_finite_f64(region, "width")?;
-        let h = require_finite_f64(region, "height")?;
-        if w < 1.0 || h < 1.0 {
-            return Err(IpcError::new(
-                error_code::INVALID_PARAMS,
-                "each redaction region must have width and height >= 1",
-            ));
-        }
-        let mut mark = Annotation::new(tool, Point::new(x, y), Color::RED, Size::Medium, style);
-        mark.points[1] = Point::new(x + w, y + h);
-        annotations.push(mark);
-    }
-
-    let include_image = params.get_bool("include_image").unwrap_or(true);
-    let max_dimension = parse_max_dimension(params)?;
-
-    let resolved = resolve_image(server, session, image_id, "redact a library screenshot", cancel)?;
-    let (image, scale) = decode_resolved(&resolved)?;
-    let (orig_w, orig_h) = (CGImage::width(Some(&image)) as f64, CGImage::height(Some(&image)) as f64);
-    let doc = Doc { state: State::original(orig_w, orig_h), annotations, base: 0, backdrop: None };
-    let rendered = render_with_paint(server, image, doc, scale)?;
-    store_and_format_edit(session, &rendered, scale, include_image, max_dimension)
-}
-
 fn op_save_image(
     server: &McpServer,
     session: &ClientSession,
@@ -736,10 +506,9 @@ fn op_save_image(
 ) -> Result<JsonValue, IpcError> {
     let image_id = require_image_id(params)?;
     let settings = Settings::load();
-    let requested_format = match params.get_str("format") {
-        Some(key) => Format::from_key(&key.to_ascii_lowercase()).ok_or_else(|| {
-            IpcError::new(error_code::INVALID_PARAMS, "format must be one of 'png', 'jpeg', 'heic', 'auto'")
-        })?,
+    let format = match params.get_str("format") {
+        Some(key) => Format::from_key(&key.to_ascii_lowercase())
+            .ok_or_else(|| IpcError::new(error_code::INVALID_PARAMS, "format must be one of 'png', 'jpeg', 'heic'"))?,
         None => settings.format,
     };
     let stem = match params.get_str("filename") {
@@ -754,13 +523,12 @@ fn op_save_image(
     let resolved = resolve_image(server, session, image_id, "export a library screenshot", cancel)?;
     let (image, scale) = decode_resolved(&resolved)?;
     let (export_image, export_scale) = maybe_downscale(&image, scale, downscale_retina);
-    let concrete_format = output::resolve_format(&export_image, requested_format);
-    let bytes = output::encode_with_quality(&export_image, concrete_format, export_scale, 0.9)
+    let bytes = output::encode_with_quality(&export_image, format, export_scale, 0.9)
         .ok_or_else(|| IpcError::new(error_code::INTERNAL_ERROR, "Failed to encode image"))?;
 
     let target_dir = server.delegate().screenshots_dir();
-    let (saved_path, mut file) = security::create_unique_confined(&target_dir, &stem, concrete_format.extension())
-        .map_err(|err| {
+    let (saved_path, mut file) =
+        security::create_unique_confined(&target_dir, &stem, format.extension()).map_err(|err| {
             IpcError::new(error_code::PERMISSION_DENIED, format!("Failed to create output file safely: {err}"))
         })?;
     file.write_all(&bytes)
@@ -773,7 +541,7 @@ fn op_save_image(
     }
     let mut fields = vec![
         ("saved_path", JsonValue::from(saved_path.to_string_lossy().as_ref())),
-        ("format", JsonValue::from(concrete_format.key())),
+        ("format", JsonValue::from(format.key())),
         ("width", JsonValue::from(CGImage::width(Some(&export_image)))),
         ("height", JsonValue::from(CGImage::height(Some(&export_image)))),
         ("byte_size", JsonValue::from(bytes.len())),
@@ -785,81 +553,14 @@ fn op_save_image(
     Ok(JsonValue::object(fields))
 }
 
-fn op_upload_image(
-    server: &McpServer,
-    session: &ClientSession,
-    params: &JsonValue,
-    cancel: &AtomicBool,
-) -> Result<JsonValue, IpcError> {
-    if !server.delegate().upload_enabled() {
-        return Err(IpcError::new(
-            error_code::PERMISSION_DENIED,
-            "S3 upload is disabled in Kadro Settings -> General -> Advanced.",
-        ));
+fn format_from_path(path: &Path) -> Option<&'static str> {
+    match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "png" => Some("png"),
+        "jpg" | "jpeg" => Some("jpeg"),
+        "heic" => Some("heic"),
+        "gif" => Some("gif"),
+        _ => None,
     }
-    let storage = server.delegate().upload_storage();
-    if !storage.is_configured() {
-        return Err(IpcError::new(
-            error_code::NOT_FOUND,
-            "S3 upload storage is not configured in Kadro Settings -> Upload.",
-        ));
-    }
-    if let Some(problem) = storage.problem() {
-        return Err(IpcError::new(error_code::INVALID_PARAMS, problem));
-    }
-
-    let image_id = require_image_id(params)?;
-    let settings = Settings::load();
-    let requested_format = match params.get_str("format") {
-        Some(key) => Format::from_key(&key.to_ascii_lowercase()).ok_or_else(|| {
-            IpcError::new(error_code::INVALID_PARAMS, "format must be one of 'png', 'jpeg', 'heic', 'auto'")
-        })?,
-        None => settings.format,
-    };
-    let downscale_retina = params.get_bool("downscale_retina").unwrap_or(settings.downscale_retina);
-
-    let resolved = resolve_image(server, session, image_id, "read a library screenshot for upload", cancel)?;
-    let (image, scale) = decode_resolved(&resolved)?;
-
-    let link_description = match storage.links {
-        LinkKind::None => "no share link",
-        LinkKind::Presigned => "a temporary presigned link",
-        LinkKind::Public => "a permanent public link",
-    };
-    let summary = format!(
-        "Target bucket: {} ({link_description}). Image: {} ({}x{} px).",
-        storage.bucket,
-        resolved.id,
-        CGImage::width(Some(&image)),
-        CGImage::height(Some(&image))
-    );
-    if !server.delegate().confirm_upload(&session.client_name(), &summary, cancel) {
-        return Err(IpcError::new(error_code::USER_CANCELLED, "User declined S3 upload"));
-    }
-
-    let (export_image, export_scale) = maybe_downscale(&image, scale, downscale_retina);
-    let concrete_format = output::resolve_format(&export_image, requested_format);
-    let bytes = output::encode_with_quality(&export_image, concrete_format, export_scale, 0.9)
-        .ok_or_else(|| IpcError::new(error_code::INTERNAL_ERROR, "Failed to encode image for upload"))?;
-    let base_name = output::templated_file_name(&settings.file_name_template, None);
-    let ext = concrete_format.extension();
-    let object_name = format!("{base_name} {}.{ext}", random_hex(12));
-    let mime = match ext {
-        "jpg" => "image/jpeg",
-        "heic" => "image/heic",
-        _ => "image/png",
-    };
-
-    let link = storage
-        .put(&object_name, &bytes, mime)
-        .map_err(|err| IpcError::new(error_code::INTERNAL_ERROR, format!("Upload failed: {err}")))?;
-    Ok(JsonValue::object(vec![
-        ("uploaded", JsonValue::Bool(true)),
-        ("link", link.map_or(JsonValue::Null, JsonValue::from)),
-        ("link_kind", JsonValue::from(storage.links.key())),
-        ("format", JsonValue::from(concrete_format.key())),
-        ("byte_size", JsonValue::from(bytes.len())),
-    ]))
 }
 
 fn decode_resolved(resolved: &ResolvedImage) -> Result<(CFRetained<CGImage>, f64), IpcError> {
@@ -878,209 +579,6 @@ fn maybe_downscale(image: &CGImage, scale: f64, downscale_retina: bool) -> (CFRe
     (output::retain(image), scale)
 }
 
-fn compute_resize_state(
-    orig_w: f64,
-    orig_h: f64,
-    req_width: Option<u32>,
-    req_height: Option<u32>,
-    keep_aspect: bool,
-) -> Result<State, IpcError> {
-    let base = State::original(orig_w, orig_h);
-    let (target_w, target_h) = match (req_width, req_height, keep_aspect) {
-        (Some(w), None, true) => {
-            let s = base.resized(f64::from(w));
-            (s.width, s.height)
-        }
-        (None, Some(h), true) => {
-            let h = f64::from(h);
-            let w = (h * orig_w / orig_h).round().max(1.0);
-            (w, h)
-        }
-        (Some(w), Some(h), true) => {
-            let ratio = (f64::from(w) / orig_w).min(f64::from(h) / orig_h);
-            ((orig_w * ratio).round().max(1.0), (orig_h * ratio).round().max(1.0))
-        }
-        (Some(w), Some(h), false) => (f64::from(w), f64::from(h)),
-        _ => {
-            return Err(IpcError::new(error_code::INVALID_PARAMS, "invalid resize dimensions"));
-        }
-    };
-    if target_w > f64::from(MAX_EDIT_DIMENSION) || target_h > f64::from(MAX_EDIT_DIMENSION) {
-        return Err(IpcError::new(
-            error_code::INVALID_PARAMS,
-            format!("computed output size ({target_w}x{target_h}) exceeds maximum {MAX_EDIT_DIMENSION}px"),
-        ));
-    }
-    Ok(State { width: target_w, height: target_h, ..base })
-}
-
-fn render_with_paint(
-    server: &McpServer,
-    image: CFRetained<CGImage>,
-    doc: Doc,
-    scale: f64,
-) -> Result<CFRetained<CGImage>, IpcError> {
-    struct SendImage(CFRetained<CGImage>);
-    // SAFETY: `CGImage` is immutable and safe to transfer to the rendering thread.
-    unsafe impl Send for SendImage {}
-    let send_img = SendImage(image);
-    server
-        .delegate()
-        .render_annotated(Box::new(move || {
-            let img = send_img.0;
-            document::render(std::slice::from_ref(&img), &doc, None, scale)
-        }))
-        .ok_or_else(|| IpcError::new(error_code::INTERNAL_ERROR, "Failed to render annotated image"))
-}
-
-fn store_and_format_edit(
-    session: &ClientSession,
-    image: &CGImage,
-    scale: f64,
-    include_image: bool,
-    max_dimension: u32,
-) -> Result<JsonValue, IpcError> {
-    let stored = session.store.insert_image(image, scale)?;
-    let mut fields = vec![
-        ("image_id", JsonValue::from(stored.id.as_str())),
-        ("width", JsonValue::from(stored.width)),
-        ("height", JsonValue::from(stored.height)),
-        ("scale", JsonValue::from(stored.scale)),
-        ("format", JsonValue::from("png")),
-    ];
-    if include_image {
-        let transport = encode_transport_image(image, scale, max_dimension)?;
-        append_transport_fields(&mut fields, transport);
-    }
-    Ok(JsonValue::object(fields))
-}
-
-fn parse_annotation(spec: &JsonValue) -> Result<Annotation, IpcError> {
-    let tool_name = spec
-        .get_str("tool")
-        .ok_or_else(|| IpcError::new(error_code::INVALID_PARAMS, "each annotation requires a 'tool' name"))?;
-    let tool = match tool_name {
-        "arrow" => Tool::Arrow,
-        "line" => Tool::Line,
-        "rect" => Tool::Rect,
-        "oval" => Tool::Oval,
-        "pen" => Tool::Pen,
-        "highlighter" => Tool::Highlighter,
-        "text" => Tool::Text,
-        "counter" => Tool::Counter,
-        "spotlight" => Tool::Spotlight,
-        "magnifier" => Tool::Magnifier,
-        other => {
-            return Err(IpcError::new(
-                error_code::INVALID_PARAMS,
-                format!(
-                    "unsupported annotation tool '{other}'; use arrow, line, rect, oval, pen, highlighter, text, counter, spotlight or magnifier"
-                ),
-            ));
-        }
-    };
-    let color = match spec.get_str("color") {
-        Some(hex) => settings::parse_color(hex).ok_or_else(|| {
-            IpcError::new(error_code::INVALID_PARAMS, format!("color '{hex}' must use #RRGGBB format"))
-        })?,
-        None => Color::RED,
-    };
-    let size = match spec.get_str("size").unwrap_or("m") {
-        "s" | "small" => Size::Small,
-        "m" | "medium" => Size::Medium,
-        "l" | "large" => Size::Large,
-        "xl" | "huge" => Size::Huge,
-        other => {
-            return Err(IpcError::new(
-                error_code::INVALID_PARAMS,
-                format!("size must be 's', 'm', 'l' or 'xl', got '{other}'"),
-            ));
-        }
-    };
-    let style = spec.get_u64("style").map_or(0, |s| s as usize);
-    let max_styles = tool.styles().len();
-    if max_styles > 0 && style >= max_styles {
-        return Err(IpcError::new(
-            error_code::INVALID_PARAMS,
-            format!("style {style} out of range for tool '{tool_name}' (0..{max_styles})"),
-        ));
-    }
-
-    let mut annotation = match tool {
-        Tool::Pen | Tool::Highlighter => {
-            let raw_points =
-                spec.get("points").and_then(JsonValue::as_array).filter(|pts| pts.len() >= 2).ok_or_else(|| {
-                    IpcError::new(
-                        error_code::INVALID_PARAMS,
-                        format!("tool '{tool_name}' requires a 'points' array with at least 2 {{x, y}} items"),
-                    )
-                })?;
-            let mut pts = Vec::with_capacity(raw_points.len());
-            for pt in raw_points {
-                pts.push(Point::new(require_finite_f64(pt, "x")?, require_finite_f64(pt, "y")?));
-            }
-            let mut a = Annotation::new(tool, pts[0], color, size, style);
-            a.points = pts;
-            a
-        }
-        Tool::Text => {
-            let text = spec
-                .get_str("text")
-                .filter(|t| !t.trim().is_empty())
-                .ok_or_else(|| IpcError::new(error_code::INVALID_PARAMS, "tool 'text' requires non-empty 'text'"))?;
-            let at = Point::new(require_finite_f64(spec, "x")?, require_finite_f64(spec, "y")?);
-            let mut a = Annotation::new(Tool::Text, at, color, size, style);
-            a.text = text.to_string();
-            a
-        }
-        Tool::Counter => {
-            let at = Point::new(require_finite_f64(spec, "x")?, require_finite_f64(spec, "y")?);
-            Annotation::new(Tool::Counter, at, color, size, style)
-        }
-        _ => {
-            let start = Point::new(require_finite_f64(spec, "x")?, require_finite_f64(spec, "y")?);
-            let end = Point::new(require_finite_f64(spec, "x2")?, require_finite_f64(spec, "y2")?);
-            let mut a = Annotation::new(tool, start, color, size, style);
-            a.points[1] = end;
-            a
-        }
-    };
-    if annotation.is_degenerate() {
-        return Err(IpcError::new(
-            error_code::INVALID_PARAMS,
-            format!("annotation '{tool_name}' is too small or degenerate"),
-        ));
-    }
-    annotation.style = if max_styles == 0 { 0 } else { style };
-    Ok(annotation)
-}
-
-fn require_finite_f64(obj: &JsonValue, key: &str) -> Result<f64, IpcError> {
-    obj.get_f64(key)
-        .filter(|v| v.is_finite())
-        .ok_or_else(|| IpcError::new(error_code::INVALID_PARAMS, format!("'{key}' must be a finite number")))
-}
-
-fn parse_optional_edit_dim(obj: &JsonValue, key: &str) -> Result<Option<u32>, IpcError> {
-    let Some(raw) = obj.get(key) else {
-        return Ok(None);
-    };
-    if matches!(raw, JsonValue::Null) {
-        return Ok(None);
-    }
-    let value = raw
-        .as_u64()
-        .and_then(|n| u32::try_from(n).ok())
-        .ok_or_else(|| IpcError::new(error_code::INVALID_PARAMS, format!("'{key}' must be a positive integer")))?;
-    if value == 0 || value > MAX_EDIT_DIMENSION {
-        return Err(IpcError::new(
-            error_code::INVALID_PARAMS,
-            format!("'{key}' must be between 1 and {MAX_EDIT_DIMENSION}"),
-        ));
-    }
-    Ok(Some(value))
-}
-
 /// Resolves an `image_id` strictly within the session image store or the user's screenshot library.
 pub fn resolve_image(
     server: &McpServer,
@@ -1096,7 +594,7 @@ pub fn resolve_image(
             .ok_or_else(|| IpcError::new(error_code::NOT_FOUND, format!("Unknown session image_id '{image_id}'")))?;
         let bytes = security::read_regular_file_confined(&stored.path, None, MAX_IMAGE_FILE_BYTES)
             .map_err(|err| IpcError::new(error_code::INTERNAL_ERROR, format!("Failed to read session image: {err}")))?;
-        return Ok(ResolvedImage { id: stored.id, path: stored.path, bytes, from_library: false, modified: None });
+        return Ok(ResolvedImage { id: stored.id, path: stored.path, bytes, modified: None });
     }
     if image_id.starts_with("lib_") {
         if !server.delegate().library_enabled() {
@@ -1116,13 +614,7 @@ pub fn resolve_image(
             .map_err(|err| {
                 IpcError::new(error_code::PERMISSION_DENIED, format!("Refused to read screenshot file safely: {err}"))
             })?;
-        return Ok(ResolvedImage {
-            id: image_id.to_string(),
-            path: entry.path,
-            bytes,
-            from_library: true,
-            modified: Some(entry.modified),
-        });
+        return Ok(ResolvedImage { id: image_id.to_string(), path: entry.path, bytes, modified: Some(entry.modified) });
     }
     Err(IpcError::new(
         error_code::INVALID_PARAMS,
@@ -1270,10 +762,10 @@ pub fn random_hex(num_bytes: usize) -> String {
     let status = unsafe { SecRandomCopyBytes(std::ptr::null(), bytes.len(), bytes.as_mut_ptr()) };
     if status != 0 {
         let fallback = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-        let hash = sigv4::sha256(&fallback.to_le_bytes());
-        return sigv4::hex(&hash[..num_bytes.min(hash.len())]);
+        let hash = library::sha256_hex(&fallback.to_le_bytes());
+        return hash[..(num_bytes * 2).min(hash.len())].to_string();
     }
-    sigv4::hex(&bytes)
+    library::hex(&bytes)
 }
 
 fn format_date(unix_seconds: u64) -> String {

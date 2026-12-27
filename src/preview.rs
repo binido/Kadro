@@ -1,13 +1,12 @@
 //! Screenshot preview in the screen corner, and confirmations when the preview is off.
 
 use std::cell::{Cell, RefCell};
-use std::path::Path;
 use std::ptr::NonNull;
 
 use block2::RcBlock;
 use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, Bool, ProtocolObject, Sel};
+use objc2::runtime::{AnyObject, ProtocolObject, Sel};
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSBackingStoreType, NSBezierPath, NSButton, NSColor, NSDragOperation, NSDraggingContext, NSDraggingItem,
@@ -18,17 +17,13 @@ use objc2_app_kit::{
 use objc2_core_foundation::CFRetained;
 use objc2_core_graphics::{CGContext, CGImage};
 use objc2_foundation::{
-    NSArray, NSBundle, NSEdgeInsets, NSError, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSTimer,
-    NSURL,
-};
-use objc2_user_notifications::{
-    UNAuthorizationOptions, UNMutableNotificationContent, UNNotificationRequest, UNUserNotificationCenter,
+    NSArray, NSEdgeInsets, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSTimer, NSURL,
 };
 
 use crate::capture::Shot;
 use crate::output::{self, in_background};
-use crate::settings::{Confirmation, PreviewHiding, Settings};
-use crate::{assets, editor, geometry, glass, pin, recognize, settings, upload};
+use crate::settings::{PreviewHiding, Settings};
+use crate::{assets, editor, geometry, glass, pin, recognize};
 
 /// Largest thumbnail size in points.
 const MAX_SIZE: NSSize = NSSize::new(240.0, 176.0);
@@ -183,15 +178,6 @@ define_class!(
         #[unsafe(method(recognizeText:))]
         fn recognize_text(&self, _sender: Option<&AnyObject>) {
             recognize::recognize_and_show(self.ivars().image.clone());
-        }
-
-        // The link goes to the clipboard when the upload finishes, and the screenshot counts as sent.
-        #[unsafe(method(uploadImage:))]
-        fn upload_image(&self, _sender: Option<&AnyObject>) {
-            let ivars = self.ivars();
-            upload::upload(self.mtm(), ivars.image.clone(), ivars.scale, Some(ivars.shot.clone()));
-            ivars.handled.set(true);
-            dismiss(Dismissal::Done);
         }
 
         #[unsafe(method(pinImage:))]
@@ -428,19 +414,17 @@ fn dismiss(reason: Dismissal) {
 }
 
 /// Confirms copying and saving when the preview is off.
-pub fn confirm(mtm: MainThreadMarker, copied: bool, saved: Option<&Path>, shot: &Shot) {
-    let text = match (copied, saved.is_some()) {
+pub fn confirm(mtm: MainThreadMarker, copied: bool, saved: bool, shot: &Shot) {
+    if !Settings::load().confirm_without_preview {
+        return;
+    }
+    let text = match (copied, saved) {
         (true, true) => "Copied and saved",
         (true, false) => "Copied to clipboard",
         (false, true) => "Saved",
         (false, false) => return,
     };
-    match Settings::load().confirmation {
-        Confirmation::None => {}
-        // Without a bundle the process has no identifier, and the notification center crashes on access.
-        Confirmation::Notification if NSBundle::mainBundle().bundleIdentifier().is_some() => notify(text, saved),
-        Confirmation::Notification | Confirmation::Popup => popup(mtm, text, shot),
-    }
+    popup(mtm, text, shot);
 }
 
 /// Short banner at the bottom of the screen with the screenshot.
@@ -492,25 +476,6 @@ fn hide_popup() {
         panel.orderOut(None);
         retire(panel);
     }
-}
-
-/// macOS notification. Permission is requested on the first notification, a denial just silences them.
-fn notify(text: &str, saved: Option<&Path>) {
-    let center = UNUserNotificationCenter::currentNotificationCenter();
-    let content = UNMutableNotificationContent::new();
-    content.setTitle(&NSString::from_str(text));
-    if let Some(name) = saved.and_then(|path| path.file_name()) {
-        content.setBody(&NSString::from_str(&name.to_string_lossy()));
-    }
-    let identifier = NSString::from_str(&format!("kadro-{}", std::process::id()));
-    let request = UNNotificationRequest::requestWithIdentifier_content_trigger(&identifier, &content, None);
-    let granted = RcBlock::new(move |granted: Bool, _error: *mut NSError| {
-        if granted.as_bool() {
-            UNUserNotificationCenter::currentNotificationCenter()
-                .addNotificationRequest_withCompletionHandler(&request, None);
-        }
-    });
-    center.requestAuthorizationWithOptions_completionHandler(UNAuthorizationOptions::Alert, &granted);
 }
 
 /// Non-activating borderless floating panel that does not take focus from the captured app.
@@ -565,18 +530,13 @@ pub fn to_cocoa(mtm: MainThreadMarker, global: NSRect) -> NSRect {
 
 /// Bottom row preview buttons from left to right.
 fn button_row() -> Vec<(&'static [u8], Sel, &'static str)> {
-    let mut row = vec![
+    vec![
         (assets::SQUARE_PEN, sel!(editImage:), "Edit"),
         (assets::COPY, sel!(copyImage:), "Copy"),
         (assets::SAVE, sel!(saveImage:), "Save"),
-        (assets::CLOUD_UPLOAD, sel!(uploadImage:), "Upload"),
         (assets::SCAN_TEXT, sel!(recognizeText:), "Recognize Text"),
         (assets::PIN, sel!(pinImage:), "Pin"),
-    ];
-    if !settings::upload_enabled() {
-        row.retain(|(icon, ..)| *icon != assets::CLOUD_UPLOAD);
-    }
-    row
+    ]
 }
 
 fn bar_width(buttons: usize) -> f64 {

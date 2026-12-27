@@ -13,7 +13,7 @@ use objc2_core_foundation::{CFArray, CFRetained};
 use objc2_foundation::{NSArray, NSDictionary, NSString, NSUserDefaults, ns_string};
 
 use crate::bridge::{self, number};
-use crate::{browser, capture, editor, output, overlay, pin, settings, upload};
+use crate::{browser, capture, editor, output, overlay, pin, settings};
 
 type OSStatus = i32;
 
@@ -184,14 +184,12 @@ pub enum Action {
     EditLast,
     RecognizeText,
     ScrollCapture,
-    UploadLast,
     OpenLibrary,
-    ShowMenu,
 }
 
 impl Action {
     /// Order of menu items and rows in settings.
-    pub const ALL: [Action; 13] = [
+    pub const ALL: [Action; 11] = [
         Action::Region,
         Action::RepeatRegion,
         Action::Screen,
@@ -201,10 +199,8 @@ impl Action {
         Action::ScrollCapture,
         Action::PinLast,
         Action::EditLast,
-        Action::UploadLast,
         Action::OpenLibrary,
         Action::RecognizeText,
-        Action::ShowMenu,
     ];
 
     pub fn title(self) -> &'static str {
@@ -219,9 +215,7 @@ impl Action {
             Action::EditLast => "Edit Last Screenshot",
             Action::RecognizeText => "Recognize Text",
             Action::ScrollCapture => "Scrolling Capture",
-            Action::UploadLast => "Upload Last Screenshot",
             Action::OpenLibrary => "Library",
-            Action::ShowMenu => "Show Kadro Menu",
         }
     }
 
@@ -239,9 +233,7 @@ impl Action {
             Action::ActiveWindow => capture::capture_active_window(mtm),
             Action::PinLast => pin::pin_last(mtm),
             Action::EditLast => editor::open_last(mtm),
-            Action::UploadLast => upload::upload_last(mtm),
             Action::OpenLibrary => browser::show(mtm),
-            Action::ShowMenu => crate::show_menu(mtm),
             Action::ScrollCapture => {
                 output::route_next(output::Route::Scroll);
                 if !overlay::select(mtm, overlay::Mode::Region) {
@@ -274,9 +266,7 @@ impl Action {
             Action::EditLast => "shortcutEditLast",
             Action::RecognizeText => "shortcutRecognizeText",
             Action::ScrollCapture => "shortcutScrollCapture",
-            Action::UploadLast => "shortcutUploadLast",
             Action::OpenLibrary => "shortcutLibrary",
-            Action::ShowMenu => "shortcutShowMenu",
         }
     }
 
@@ -293,9 +283,7 @@ impl Action {
             | Action::EditLast
             | Action::RecognizeText
             | Action::ScrollCapture
-            | Action::UploadLast
-            | Action::OpenLibrary
-            | Action::ShowMenu => {
+            | Action::OpenLibrary => {
                 return None;
             }
         };
@@ -311,11 +299,9 @@ impl Action {
         }
     }
 
-    /// Whether the action is shown in the menu and its shortcut works. Uploading the last screenshot
-    /// is turned off together with uploading itself.
+    /// Whether the action is shown in the menu and its shortcut works.
     pub fn is_enabled(self) -> bool {
-        (self != Action::UploadLast || settings::upload_enabled())
-            && settings::flag(&self.enabled_key()).unwrap_or(true)
+        settings::flag(&self.enabled_key()).unwrap_or(true)
     }
 
     pub fn set_enabled(self, enabled: bool) {
