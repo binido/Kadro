@@ -415,6 +415,19 @@ fn to_display_local(global: CGRect, display: CGRect) -> NSRect {
     NSRect::new(NSPoint::new(x, display.size.height - top - global.size.height), global.size)
 }
 
+/// Whether an area or window selection overlay is currently shown.
+pub fn is_active() -> bool {
+    WINDOWS.with_borrow(|w| !w.is_empty())
+}
+
+/// Closes any open selection overlay and notifies cancelled routes. Must run on the main thread.
+pub fn cancel_active() {
+    if is_active() {
+        output::cancel_route();
+        close();
+    }
+}
+
 /// Shows the overlay on all screens: area selection or window picking.
 /// false means the overlay was not shown, because of missing permission or it is already open.
 pub fn select(mtm: MainThreadMarker, mode: Mode) -> bool {

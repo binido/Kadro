@@ -261,6 +261,8 @@ pub const HIDE_ICON: &str = "hideMenuBarIcon";
 pub const CHECK_UPDATES: &str = "checkForUpdates";
 pub const UPLOAD_ENABLED: &str = "uploadEnabled";
 pub const LINKS_ENABLED: &str = "urlSchemeEnabled";
+pub const MCP_ENABLED: &str = "mcpEnabled";
+pub const MCP_AUTHORIZED_CLIENTS: &str = "mcpAuthorizedClients";
 pub const LAST_UPDATE_CHECK: &str = "lastUpdateCheck";
 /// Name of the settings tab opened last.
 pub const SETTINGS_TAB: &str = "settingsTab";
@@ -593,6 +595,8 @@ pub struct Settings {
     /// Run `kadro://` links from other apps.
     pub links_enabled: bool,
     pub links: LinkPolicy,
+    /// Expose Kadro tools to local MCP clients over a private Unix socket. Off by default.
+    pub mcp_enabled: bool,
     /// Upload to storage. Without it the Upload tab and all upload buttons are hidden.
     pub upload: bool,
     /// Hide the menu bar icon.
@@ -650,6 +654,7 @@ impl Settings {
             // Links turned on before the flag existed stay on.
             links_enabled: flag(LINKS_ENABLED).unwrap_or_else(|| choice::<LinkPolicy>().is_some()),
             links: choice().unwrap_or(LinkPolicy::Ask),
+            mcp_enabled: flag(MCP_ENABLED).unwrap_or(false),
             upload: upload_enabled(),
             hide_icon: flag(HIDE_ICON).unwrap_or(false),
             check_updates: flag(CHECK_UPDATES).unwrap_or(true),

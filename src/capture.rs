@@ -67,6 +67,11 @@ pub struct Shot {
     pub app: String,
 }
 
+/// Checks whether Screen Recording permission is currently granted without triggering a system prompt.
+pub fn is_screen_recording_granted() -> bool {
+    CGPreflightScreenCaptureAccess()
+}
+
 /// Checks Screen Recording permission. Without it, explains where to turn it on.
 pub fn has_access(mtm: MainThreadMarker) -> bool {
     if CGPreflightScreenCaptureAccess() {
@@ -115,6 +120,59 @@ pub fn capture_screen(mtm: MainThreadMarker) {
     let cursor = CGEvent::location(CGEvent::new(None).as_deref());
     // SCDisplay.frame and the CGEvent location share coordinates, from the top left of the main display.
     capture(move |display| geometry::contains(unsafe { display.frame() }, cursor), None, frontmost_app_name());
+}
+
+/// Captures either the display at `display_index` or the display under the cursor, without UI prompts.
+pub fn capture_screen_direct(display_index: Option<usize>) {
+    let app = frontmost_app_name();
+    match display_index {
+        Some(target_index) => with_content(move |content| {
+            let displays = unsafe { content.displays() };
+            let Some(display) = displays.iter().nth(target_index) else {
+                output::fail_mcp_capture(format!(
+                    "display_index {target_index} out of range ({} display(s) connected)",
+                    displays.len()
+                ));
+                return;
+            };
+            capture_on_display(content, &display, None, app.clone());
+        }),
+        None => {
+            let cursor = CGEvent::location(CGEvent::new(None).as_deref());
+            capture(move |display| geometry::contains(unsafe { display.frame() }, cursor), None, app);
+        }
+    }
+}
+
+/// Whether a previously selected region is saved and still fits on its display.
+pub fn has_last_area() -> bool {
+    settings::string(settings::LAST_AREA)
+        .and_then(|text| decode_area(&text))
+        .is_some_and(|(display, rect)| fits(rect, CGDisplayBounds(display).size))
+}
+
+/// Captures the saved last region without showing alerts; returns an error if none is available.
+pub fn repeat_area_direct() -> Result<(), String> {
+    let area = settings::string(settings::LAST_AREA)
+        .and_then(|text| decode_area(&text))
+        .filter(|(display, rect)| fits(*rect, CGDisplayBounds(*display).size));
+    match area {
+        Some((display, rect)) => {
+            capture_region(display, rect, frontmost_app_name());
+            Ok(())
+        }
+        None => Err("No previous region is available to repeat. Capture a region first.".into()),
+    }
+}
+
+/// Identifies the frontmost non-Kadro window and its owning application name before any alert activates Kadro.
+pub fn active_window_target() -> Option<(CGWindowID, String)> {
+    let front = NSWorkspace::sharedWorkspace().frontmostApplication()?;
+    let pid = front.processIdentifier();
+    let app_name = front.localizedName().map(|n| n.to_string()).unwrap_or_default();
+    let windows = overlay::on_screen_windows();
+    let target = windows.iter().find(|w| w.pid == pid).or_else(|| windows.first())?;
+    Some((target.id, app_name))
 }
 
 /// Captures the whole screen after a countdown in the menu bar.
@@ -186,7 +244,9 @@ const WINDOW_MARGIN: f64 = 200.0;
 pub fn capture_window(window_id: CGWindowID) {
     with_content(move |content| {
         let Some(window) = unsafe { content.windows() }.iter().find(|w| unsafe { w.windowID() } == window_id) else {
-            return eprintln!("kadro: window to capture is gone");
+            eprintln!("kadro: window to capture is gone");
+            output::fail_mcp_capture("The target window is no longer available");
+            return;
         };
         let filter = unsafe { SCContentFilter::initWithDesktopIndependentWindow(SCContentFilter::alloc(), &window) };
         let scale = f64::from(unsafe { filter.pointPixelScale() });
@@ -237,30 +297,35 @@ pub fn freeze_displays() {
 fn capture(pick: impl Fn(&SCDisplay) -> bool + 'static, region: Option<CGRect>, app: String) {
     with_content(move |content| {
         let Some(display) = unsafe { content.displays() }.iter().find(|d| pick(d)) else {
-            return eprintln!("kadro: display to capture is gone");
+            eprintln!("kadro: display to capture is gone");
+            output::fail_mcp_capture("The target display is no longer available");
+            return;
         };
-        let filter = display_filter(content, &display);
-        let scale = f64::from(unsafe { filter.pointPixelScale() });
-        let display_frame = unsafe { display.frame() };
-        let size = region.map_or_else(|| unsafe { filter.contentRect() }.size, |r| r.size);
-        let kind = if region.is_some() { Kind::Region } else { Kind::Screen };
-        let config = unsafe { SCStreamConfiguration::new() };
-        unsafe {
-            if let Some(region) = region {
-                config.setSourceRect(region);
-            }
-            config.setShowsCursor(shows_cursor(kind));
-        }
-        set_output_size(&config, size, scale);
-        let global_rect = match region {
-            Some(r) => CGRect::new(
-                CGPoint::new(display_frame.origin.x + r.origin.x, display_frame.origin.y + r.origin.y),
-                r.size,
-            ),
-            None => display_frame,
-        };
-        shoot(&filter, &config, scale, Shot { kind, global_rect, app: app.clone() });
+        capture_on_display(content, &display, region, app.clone());
     });
+}
+
+fn capture_on_display(content: &SCShareableContent, display: &SCDisplay, region: Option<CGRect>, app: String) {
+    let filter = display_filter(content, display);
+    let scale = f64::from(unsafe { filter.pointPixelScale() });
+    let display_frame = unsafe { display.frame() };
+    let size = region.map_or_else(|| unsafe { filter.contentRect() }.size, |r| r.size);
+    let kind = if region.is_some() { Kind::Region } else { Kind::Screen };
+    let config = unsafe { SCStreamConfiguration::new() };
+    unsafe {
+        if let Some(region) = region {
+            config.setSourceRect(region);
+        }
+        config.setShowsCursor(shows_cursor(kind));
+    }
+    set_output_size(&config, size, scale);
+    let global_rect = match region {
+        Some(r) => {
+            CGRect::new(CGPoint::new(display_frame.origin.x + r.origin.x, display_frame.origin.y + r.origin.y), r.size)
+        }
+        None => display_frame,
+    };
+    shoot(&filter, &config, scale, Shot { kind, global_rect, app });
 }
 
 /// Display filter without Kadro's own windows, so the overlay stays out of the screenshot even if it is not hidden yet.
@@ -309,8 +374,12 @@ pub fn with_content(f: impl Fn(&SCShareableContent) + 'static) {
             Some(content) => f(content),
             None => {
                 report(error);
+                let message = unsafe { error.as_ref() }
+                    .map(|e| e.localizedDescription().to_string())
+                    .unwrap_or_else(|| "ScreenCaptureKit capture failed".into());
+                let was_mcp = output::fail_mcp_capture(message);
                 // Permission may have been revoked while Kadro was running.
-                if !CGPreflightScreenCaptureAccess() {
+                if !was_mcp && !CGPreflightScreenCaptureAccess() {
                     DispatchQueue::main().exec_async(|| {
                         if let Some(mtm) = MainThreadMarker::new() {
                             explain_missing_access(mtm);
@@ -326,7 +395,13 @@ pub fn with_content(f: impl Fn(&SCShareableContent) + 'static) {
 fn shoot(filter: &SCContentFilter, config: &SCStreamConfiguration, scale: f64, shot: Shot) {
     let handler = RcBlock::new(move |image: *mut CGImage, error: *mut NSError| match unsafe { image.as_ref() } {
         Some(image) => output::deliver(image, scale, &shot),
-        None => report(error),
+        None => {
+            report(error);
+            let message = unsafe { error.as_ref() }
+                .map(|e| e.localizedDescription().to_string())
+                .unwrap_or_else(|| "Screenshot capture failed".into());
+            output::fail_mcp_capture(message);
+        }
     });
     unsafe {
         SCScreenshotManager::captureImageWithFilter_configuration_completionHandler(filter, config, Some(&handler));

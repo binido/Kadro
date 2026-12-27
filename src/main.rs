@@ -16,6 +16,8 @@ mod hotkeys;
 mod keys;
 mod library;
 mod links;
+mod mcp;
+mod mcp_ops;
 mod measure;
 mod output;
 mod overlay;
@@ -93,6 +95,9 @@ define_class!(
         fn did_finish_launching(&self, _notification: &NSNotification) {
             self.install_status_item();
             hotkeys::install();
+            if settings::Settings::load().mcp_enabled {
+                mcp::start();
+            }
             updates::check_on_launch();
             // Otherwise text of screenshots deleted in Finder stays in the index until the library window opens.
             if library::exists() {
@@ -115,6 +120,7 @@ define_class!(
 
         #[unsafe(method(applicationWillTerminate:))]
         fn will_terminate(&self, _notification: &NSNotification) {
+            mcp::stop();
             pin::forget_last();
         }
 

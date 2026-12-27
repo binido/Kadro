@@ -7,6 +7,7 @@ use std::io::{ErrorKind, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Mutex, mpsc};
 
 use dispatch2::{DispatchQoS, DispatchQueue, GlobalQueueIdentifier};
 use objc2::MainThreadMarker;
@@ -26,9 +27,9 @@ use objc2_foundation::{
     NSPropertyListSerialization, NSString,
 };
 use objc2_image_io::{
-    CGImageDestination, CGImageSource, kCGImageDestinationLossyCompressionQuality, kCGImagePropertyDPIHeight,
-    kCGImagePropertyDPIWidth, kCGImagePropertyGIFDelayTime, kCGImagePropertyGIFDictionary,
-    kCGImagePropertyGIFLoopCount,
+    CGImageDestination, CGImageSource, kCGImageDestinationLossyCompressionQuality, kCGImagePropertyColorModel,
+    kCGImagePropertyDPIHeight, kCGImagePropertyDPIWidth, kCGImagePropertyGIFDelayTime, kCGImagePropertyGIFDictionary,
+    kCGImagePropertyGIFLoopCount, kCGImagePropertyHasAlpha,
 };
 
 use crate::capture::{Kind, Shot};
@@ -61,6 +62,65 @@ pub enum Route {
 /// Route of the next screenshot. Set on the main thread, read on the capture thread.
 static ROUTE: AtomicU8 = AtomicU8::new(0);
 
+/// Captured image delivered back to an active MCP request instead of the normal UI flow.
+pub struct CapturedFrame {
+    pub image: CFRetained<CGImage>,
+    pub scale: f64,
+    pub shot: Shot,
+}
+
+// SAFETY: `CGImage` is immutable after creation and safe to transfer across threads.
+unsafe impl Send for CapturedFrame {}
+
+/// Outcome of an armed MCP capture request.
+pub enum CaptureOutcome {
+    Image(CapturedFrame),
+    Cancelled,
+    Failed(String),
+}
+
+/// Single-flight slot holding the pending MCP capture waiter, if any.
+static MCP_CAPTURE: Mutex<Option<mpsc::Sender<CaptureOutcome>>> = Mutex::new(None);
+
+/// Arms a single-flight MCP capture waiter. Returns `None` if another MCP capture is already active.
+pub fn try_arm_mcp_capture() -> Option<mpsc::Receiver<CaptureOutcome>> {
+    let mut slot = MCP_CAPTURE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if slot.is_some() {
+        return None;
+    }
+    let (tx, rx) = mpsc::channel();
+    *slot = Some(tx);
+    Some(rx)
+}
+
+/// Clears any pending MCP capture waiter without sending an outcome.
+pub fn disarm_mcp_capture() {
+    *MCP_CAPTURE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+}
+
+/// Notifies an armed MCP capture waiter that the user or client cancelled the capture.
+pub fn cancel_mcp_capture() {
+    let sender = MCP_CAPTURE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    if let Some(sender) = sender {
+        let _ = sender.send(CaptureOutcome::Cancelled);
+    }
+}
+
+/// Notifies an armed MCP capture waiter that capture failed with `reason`.
+/// Returns true when an MCP capture waiter consumed the failure.
+pub fn fail_mcp_capture(reason: impl Into<String>) -> bool {
+    let sender = MCP_CAPTURE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    if let Some(sender) = sender {
+        let _ = sender.send(CaptureOutcome::Failed(reason.into()));
+        return true;
+    }
+    false
+}
+
+fn take_mcp_capture() -> Option<mpsc::Sender<CaptureOutcome>> {
+    MCP_CAPTURE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
+}
+
 /// Sends the next area screenshot past the clipboard, file and preview.
 pub fn route_next(route: Route) {
     ROUTE.store(route as u8, Ordering::SeqCst);
@@ -69,6 +129,7 @@ pub fn route_next(route: Route) {
 /// The selection was cancelled, the next screenshot goes the usual way.
 pub fn cancel_route() {
     route_next(Route::Normal);
+    cancel_mcp_capture();
 }
 
 /// Takes the scroll route if the selection was for it. Other routes stay in place.
@@ -124,6 +185,10 @@ pub fn deliver(image: &CGImage, scale: f64, shot: &Shot) {
 
 /// Copies and saves the finished screenshot, then shows the preview or a confirmation.
 fn finish(image: &CGImage, scale: f64, shot: &Shot) {
+    if let Some(sender) = take_mcp_capture() {
+        let _ = sender.send(CaptureOutcome::Image(CapturedFrame { image: retain(image), scale, shot: shot.clone() }));
+        return;
+    }
     let settings = Settings::load();
     let png = if settings.copy_to_clipboard { copy(image, scale) } else { None };
     let saved = if settings.save_to_file {
@@ -265,18 +330,140 @@ pub fn encode_png(image: &CGImage, scale: f64) -> Option<Vec<u8>> {
     encode(image, Format::Png, scale)
 }
 
+/// Encodes `image` in `format` using the given lossy compression quality (`0.0..=1.0`).
+pub fn encode_with_quality(image: &CGImage, format: Format, scale: f64, quality: f64) -> Option<Vec<u8>> {
+    let resolved = match format {
+        Format::Auto if looks_like_photo(image) => Format::Jpeg,
+        Format::Auto => Format::Png,
+        other => other,
+    };
+    encode_inner(image, resolved, scale, quality)
+}
+
+/// Resolves `Format::Auto` for `image` into concrete `Png` or `Jpeg`.
+pub fn resolve_format(image: &CGImage, format: Format) -> Format {
+    match format {
+        Format::Auto if looks_like_photo(image) => Format::Jpeg,
+        Format::Auto => Format::Png,
+        other => other,
+    }
+}
+
+/// Basic image metadata read through ImageIO without decoding pixel buffers.
+#[derive(Clone, PartialEq, Debug)]
+pub struct ImageMetadata {
+    pub width: usize,
+    pub height: usize,
+    pub scale: f64,
+    pub dpi_x: Option<f64>,
+    pub dpi_y: Option<f64>,
+    pub uti: Option<String>,
+    pub format: Option<String>,
+    pub color_model: Option<String>,
+    pub has_alpha: bool,
+    pub byte_size: usize,
+}
+
+/// Inspects encoded image bytes and returns dimensions, DPI scale, format and color metadata.
+pub fn inspect_image(bytes: &[u8]) -> Option<ImageMetadata> {
+    let source = unsafe { CGImageSource::with_data(&CFData::from_bytes(bytes), None) }?;
+    let image = unsafe { source.image_at_index(0, None) }?;
+    let width = CGImage::width(Some(&image));
+    let height = CGImage::height(Some(&image));
+    let uti = unsafe { source.r#type() }.map(|t| t.to_string());
+    let format = uti.as_deref().and_then(|u| match u {
+        "public.png" => Some("png".into()),
+        "public.jpeg" => Some("jpeg".into()),
+        "public.heic" => Some("heic".into()),
+        "com.compuserve.gif" => Some("gif".into()),
+        "public.tiff" => Some("tiff".into()),
+        "org.webmproject.webp" => Some("webp".into()),
+        _ => None,
+    });
+    let mut dpi_x = None;
+    let mut dpi_y = None;
+    let mut color_model = None;
+    let mut has_alpha = false;
+    if let Some(properties) = unsafe { source.properties_at_index(0, None) } {
+        // SAFETY: ImageIO property dictionaries have string keys and are toll-free bridged to NSDictionary.
+        let properties: &NSDictionary<NSString, AnyObject> = unsafe { bridge::toll_free(&*properties) };
+        // SAFETY: ImageIO property key constants are static CFStrings toll-free bridged to NSString.
+        let (key_x, key_y, key_color, key_alpha): (&NSString, &NSString, &NSString, &NSString) = unsafe {
+            (
+                bridge::toll_free(kCGImagePropertyDPIWidth),
+                bridge::toll_free(kCGImagePropertyDPIHeight),
+                bridge::toll_free(kCGImagePropertyColorModel),
+                bridge::toll_free(kCGImagePropertyHasAlpha),
+            )
+        };
+        dpi_x = bridge::number(properties, key_x).map(|n| n.doubleValue());
+        dpi_y = bridge::number(properties, key_y).map(|n| n.doubleValue());
+        has_alpha = bridge::number(properties, key_alpha).is_some_and(|n| n.boolValue());
+        color_model =
+            properties.objectForKey(key_color).and_then(|v| v.downcast::<NSString>().ok()).map(|s| s.to_string());
+    }
+    let scale = (dpi_x.unwrap_or(72.0) / 72.0).max(1.0);
+    Some(ImageMetadata {
+        width,
+        height,
+        scale,
+        dpi_x,
+        dpi_y,
+        uti,
+        format,
+        color_model,
+        has_alpha,
+        byte_size: bytes.len(),
+    })
+}
+
+/// Scales `image` to exact pixel dimensions with high-quality Core Graphics interpolation.
+pub fn resize_cgimage(image: &CGImage, width: usize, height: usize) -> Option<CFRetained<CGImage>> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let space = CGImage::color_space(Some(image));
+    // SAFETY: a null buffer lets Core Graphics allocate and own the bitmap storage.
+    let context = unsafe {
+        CGBitmapContextCreate(
+            std::ptr::null_mut(),
+            width,
+            height,
+            8,
+            0,
+            space.as_deref(),
+            CGImageAlphaInfo::PremultipliedFirst.0 | CGImageByteOrderInfo::Order32Little.0,
+        )
+    }?;
+    CGContext::set_interpolation_quality(Some(&context), CGInterpolationQuality::High);
+    let bounds = CGRect::new(CGPoint::ZERO, CGSize::new(width as f64, height as f64));
+    CGContext::draw_image(Some(&context), bounds, Some(image));
+    CGBitmapContextCreateImage(Some(&context))
+}
+
+/// Applies the configured file name template to produce a plain base name without extension.
+pub fn templated_file_name(template: &str, shot: Option<&Shot>) -> String {
+    let (date, time) = (now("yyyy-MM-dd"), now("HH.mm.ss"));
+    let (mode, app) = shot.map_or(("Image", ""), |shot| (shot.kind.title(), shot.app.as_str()));
+    file_name(template, &date, &time, mode, app)
+}
+
 pub fn retain(image: &CGImage) -> CFRetained<CGImage> {
     unsafe { CFRetained::retain(std::ptr::NonNull::from(image)) }
 }
 
 /// Encodes the screenshot to bytes of the chosen format.
 fn encode(image: &CGImage, format: Format, scale: f64) -> Option<Vec<u8>> {
+    encode_inner(image, format, scale, 0.9)
+}
+
+fn encode_inner(image: &CGImage, format: Format, scale: f64, quality: f64) -> Option<Vec<u8>> {
     let data = CFMutableData::new(None, 0)?;
     let destination =
         unsafe { CGImageDestination::with_data(&data, &CFString::from_static_str(format.uti()), 1, None) }?;
     // DPI 144 on a Retina screenshot makes Preview and browsers show it at point size, not pixel size.
     let dpi = CFNumber::new_f64(72.0 * scale);
-    let quality = CFNumber::new_f64(0.9);
+    let quality = CFNumber::new_f64(quality.clamp(0.1, 1.0));
     let keys =
         unsafe { [kCGImagePropertyDPIWidth, kCGImagePropertyDPIHeight, kCGImageDestinationLossyCompressionQuality] };
     let properties = CFDictionary::<CFString, CFNumber>::from_slices(&keys, &[&dpi, &dpi, &quality]);

@@ -115,6 +115,7 @@ define_class!(
 
         #[unsafe(method(cancelScrolling:))]
         fn cancel_scrolling(&self, _sender: Option<&AnyObject>) {
+            output::cancel_mcp_capture();
             close();
         }
     }
@@ -165,12 +166,27 @@ define_class!(
     }
 );
 
+/// Whether a scrolling capture session is currently open.
+pub fn is_active() -> bool {
+    SESSION.with_borrow(Option::is_some)
+}
+
+/// Cancels any open scrolling capture session. Must run on the main thread.
+pub fn cancel_active() {
+    if is_active() {
+        output::cancel_mcp_capture();
+        close();
+    }
+}
+
 /// Starts a session for `rect` in points from the display top left corner: shows the frame
 /// and the direction buttons.
 pub fn start(display: CGDirectDisplayID, rect: CGRect, app: String) {
     capture::with_content(move |content| {
         let Some(found) = unsafe { content.displays() }.iter().find(|d| unsafe { d.displayID() } == display) else {
-            return eprintln!("kadro: display to capture is gone");
+            eprintln!("kadro: display to capture is gone");
+            output::fail_mcp_capture("The target display is no longer available");
+            return;
         };
         let filter = capture::display_filter(content, &found);
         let scale = f64::from(unsafe { filter.pointPixelScale() });
@@ -377,7 +393,10 @@ fn grab() {
 
 /// Next frame. It is stitched only once the image stops changing.
 fn received(frame: Option<Frame>) {
-    let Some(frame) = frame else { return close() };
+    let Some(frame) = frame else {
+        output::fail_mcp_capture("Scrolling frame capture failed");
+        return close();
+    };
     let Some(mode) = with_session(|s| s.mode).flatten() else { return };
     let frame = if mode == Mode::Up { frame.flipped() } else { frame };
     let next = with_session(|session| {
@@ -476,7 +495,10 @@ fn finish() {
         return;
     };
     close();
-    let (Some(image), scale, area, app) = result else { return };
+    let (Some(image), scale, area, app) = result else {
+        output::cancel_mcp_capture();
+        return;
+    };
     let height = CGImage::height(Some(&image)) as f64 / scale;
     let shot =
         Shot { kind: Kind::Region, global_rect: CGRect::new(area.origin, CGSize::new(area.size.width, height)), app };
@@ -493,6 +515,11 @@ fn close() {
         session.border.orderOut(None);
     }
     CONTROLLER.take();
+}
+
+/// Whether Kadro has Accessibility permission. Without it macOS drops wheel events.
+pub fn is_trusted() -> bool {
+    trusted()
 }
 
 /// Whether Kadro has Accessibility permission. Without it macOS drops wheel events.

@@ -1,0 +1,17 @@
+[package]
+name = "kadro-mcp"
+version = "0.15.0"
+edition = "2024"
+description = "Optional Model Context Protocol (MCP) stdio adapter for Kadro"
+
+[dependencies]
+kadro-ipc = { path = "../kadro-ipc" }
+rmcp = { version = "3.17", default-features = false, features = ["macros", "server", "transport-io"] }
+schemars = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["io-std", "io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-util = { version = "0.7", default-features = false }
+
+[lints]
+workspace = true

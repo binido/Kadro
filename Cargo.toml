@@ -3,9 +3,14 @@ name = "kadro"
 version = "0.15.0"
 edition = "2024"
 
+[workspace]
+members = [".", "crates/kadro-ipc", "crates/kadro-mcp"]
+default-members = ["."]
+
 [dependencies]
 block2 = "0.6.2"
 dispatch2 = "0.3.1"
+kadro-ipc = { path = "crates/kadro-ipc" }
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", features = ["objc2-uniform-type-identifiers"] }
 objc2-core-foundation = "0.3"
@@ -28,10 +33,10 @@ panic = "abort"
 
 # Lint set from https://github.com/apollographql/rust-best-practices:
 # explicit pointer casts, borrowing instead of needless ownership and a consistent style.
-[lints.rust]
+[workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 
-[lints.clippy]
+[workspace.lints.clippy]
 borrow_as_ptr = "warn"
 cast_lossless = "warn"
 explicit_iter_loop = "warn"
@@ -44,3 +49,6 @@ redundant_closure_for_method_calls = "warn"
 ref_as_ptr = "warn"
 semicolon_if_nothing_returned = "warn"
 trivially_copy_pass_by_ref = "warn"
+
+[lints]
+workspace = true

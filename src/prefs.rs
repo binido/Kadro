@@ -9,11 +9,12 @@ use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSApplication, NSBeep, NSBezelStyle, NSButton, NSCellImagePosition, NSColor,
     NSColorSpace, NSColorWell, NSColorWellStyle, NSControl, NSControlStateValueOff, NSControlStateValueOn,
     NSControlTextEditingDelegate, NSEvent, NSEventModifierFlags, NSFontAttributeName, NSForegroundColorAttributeName,
-    NSGridCell, NSGridCellPlacement, NSGridView, NSImageView, NSLayoutAttribute, NSLineBreakMode, NSModalResponseOK,
-    NSOpenPanel, NSPopUpButton, NSResponder, NSSecureTextField, NSStackView, NSTabView, NSTabViewController,
-    NSTabViewControllerTabStyle, NSTabViewItem, NSTextAlignment, NSTextField, NSTextFieldDelegate,
-    NSUserInterfaceItemIdentification, NSUserInterfaceLayoutOrientation, NSView, NSViewController, NSWindow,
-    NSWindowCollectionBehavior, NSWindowStyleMask, NSWindowToolbarStyle, NSWorkspace,
+    NSGridCell, NSGridCellPlacement, NSGridView, NSImageView, NSLayoutAttribute, NSLineBreakMode, NSMenu, NSMenuItem,
+    NSModalResponseOK, NSOpenPanel, NSPasteboard, NSPasteboardTypeString, NSPopUpButton, NSResponder,
+    NSSecureTextField, NSStackView, NSTabView, NSTabViewController, NSTabViewControllerTabStyle, NSTabViewItem,
+    NSTextAlignment, NSTextField, NSTextFieldDelegate, NSUserInterfaceItemIdentification,
+    NSUserInterfaceLayoutOrientation, NSView, NSViewController, NSWindow, NSWindowCollectionBehavior,
+    NSWindowStyleMask, NSWindowToolbarStyle, NSWorkspace,
 };
 use objc2_foundation::{
     NSArray, NSAttributedString, NSDictionary, NSLocale, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRange,
@@ -21,13 +22,15 @@ use objc2_foundation::{
 };
 use objc2_service_management::{SMAppService, SMAppServiceStatus};
 
+use kadro_ipc::protocol::{self, ClientConfigFormat};
+
 use crate::hotkeys::{self, Action, Shortcut};
 use crate::settings::{
     self, AfterCapture, Choice, Confirmation, Cursor, DEFAULT_FILE_NAME_TEMPLATE, DefaultZoom, EscAction, Format,
     LibraryLimit, LinkExpiry, LinkKind, LinkPolicy, PreviewHiding, ScrollLimit, ScrollSpeed, Settings,
     WindowBackground,
 };
-use crate::{assets, glass, keys, library, output, recognize, updates, upload};
+use crate::{assets, glass, keys, library, mcp, output, recognize, updates, upload};
 
 const MARGIN: f64 = 24.0;
 const FIELD_WIDTH: f64 = 240.0;
@@ -63,6 +66,9 @@ struct ControllerIvars {
     test_button: OnceCell<Retained<NSButton>>,
     /// Result of the storage connection check.
     test_status: OnceCell<Retained<NSTextField>>,
+    mcp_status: OnceCell<Retained<NSTextField>>,
+    mcp_clients: OnceCell<Retained<NSTextField>>,
+    mcp_revoke: OnceCell<Retained<NSButton>>,
     shortcuts: RefCell<Vec<Retained<ShortcutButton>>>,
 }
 
@@ -242,6 +248,76 @@ define_class!(
         fn toggle_links(&self, sender: &NSButton) {
             settings::set_flag(settings::LINKS_ENABLED, is_on(sender));
             rebuild_later();
+        }
+
+        #[unsafe(method(toggleMcp:))]
+        fn toggle_mcp(&self, sender: &NSButton) {
+            let enabled = is_on(sender);
+            settings::set_flag(settings::MCP_ENABLED, enabled);
+            if enabled {
+                mcp::start();
+            } else {
+                mcp::stop();
+            }
+            rebuild_later();
+        }
+
+        #[unsafe(method(showMcpCopyMenu:))]
+        fn show_mcp_copy_menu(&self, sender: &NSButton) {
+            let mtm = self.mtm();
+            let menu = NSMenu::new(mtm);
+            for (tag, title) in [
+                (0isize, "Copy for Claude Code"),
+                (1, "Copy for Codex"),
+                (2, "Copy for OpenCode"),
+                (3, "Copy JSON Configuration"),
+            ] {
+                let item = unsafe {
+                    menu.addItemWithTitle_action_keyEquivalent(
+                        &NSString::from_str(title),
+                        Some(sel!(copyMcpConfig:)),
+                        ns_string!(""),
+                    )
+                };
+                unsafe { item.setTarget(Some(self)) };
+                item.setTag(tag);
+            }
+            let origin = NSPoint::new(0.0, sender.bounds().size.height + 4.0);
+            menu.popUpMenuPositioningItem_atLocation_inView(None, origin, Some(sender));
+        }
+
+        #[unsafe(method(copyMcpConfig:))]
+        fn copy_mcp_config(&self, sender: &NSMenuItem) {
+            let (format, label) = match sender.tag() {
+                0 => (ClientConfigFormat::ClaudeCode, "Claude Code"),
+                1 => (ClientConfigFormat::Codex, "Codex"),
+                2 => (ClientConfigFormat::OpenCode, "OpenCode"),
+                _ => (ClientConfigFormat::GenericJson, "JSON"),
+            };
+            let snippet = protocol::client_config_snippet(format, &mcp::suggested_binary_path());
+            let pasteboard = NSPasteboard::generalPasteboard();
+            pasteboard.clearContents();
+            // SAFETY: the system pasteboard string type constant lives for the whole process.
+            pasteboard.setString_forType(&NSString::from_str(&snippet), unsafe { NSPasteboardTypeString });
+            if let Some(status) = self.ivars().mcp_status.get() {
+                status.setTextColor(Some(&NSColor::systemGreenColor()));
+                status.setStringValue(&NSString::from_str(&format!("Copied {label} configuration to clipboard.")));
+            }
+        }
+
+        #[unsafe(method(revokeMcpPermissions:))]
+        fn revoke_mcp_permissions(&self, _sender: &NSButton) {
+            let alert = NSAlert::new(self.mtm());
+            alert.setMessageText(ns_string!("Revoke MCP client permissions?"));
+            alert.setInformativeText(ns_string!(
+                "Kadro disconnects all active MCP sessions and clears all remembered \"Always Allow\" clients. Clients will have to be approved again."
+            ));
+            alert.addButtonWithTitle(ns_string!("Revoke"));
+            alert.addButtonWithTitle(ns_string!("Cancel"));
+            if alert.runModal() == NSAlertFirstButtonReturn {
+                mcp::revoke_all();
+                self.update_mcp_controls();
+            }
         }
 
         // The action index in Action::ALL is in the checkbox tag.
@@ -450,6 +526,54 @@ impl Controller {
             field.setEnabled(public);
         }
     }
+
+    fn update_mcp_controls(&self) {
+        let status = mcp::status();
+        if let Some(label) = self.ivars().mcp_status.get() {
+            let (text, color) = if let Some(err) = &status.last_error {
+                (format!("Error: {err}"), NSColor::systemRedColor())
+            } else if status.running {
+                let count = status.connected_clients.len();
+                let suffix = if count == 1 { "1 active session" } else { "active sessions" };
+                let text = if count == 0 {
+                    "Listening on local socket".to_string()
+                } else if count == 1 {
+                    format!("Listening · {suffix}")
+                } else {
+                    format!("Listening · {count} {suffix}")
+                };
+                (text, NSColor::systemGreenColor())
+            } else {
+                ("Stopped".to_string(), NSColor::secondaryLabelColor())
+            };
+            label.setTextColor(Some(&color));
+            label.setStringValue(&NSString::from_str(&text));
+        }
+        if let Some(clients_label) = self.ivars().mcp_clients.get() {
+            let connected = if status.connected_clients.is_empty() {
+                "None connected".to_string()
+            } else {
+                status
+                    .connected_clients
+                    .iter()
+                    .map(|c| {
+                        let state = if c.authorized { "" } else { ", pending" };
+                        format!("{} (PID {}{state})", c.client_name, c.peer_pid)
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let trusted = match status.trusted_client_count {
+                0 => "no remembered clients".to_string(),
+                1 => "1 remembered client".to_string(),
+                n => format!("{n} remembered clients"),
+            };
+            clients_label.setStringValue(&NSString::from_str(&format!("{connected} · {trusted}")));
+        }
+        if let Some(revoke) = self.ivars().mcp_revoke.get() {
+            revoke.setEnabled(!status.connected_clients.is_empty() || status.trusted_client_count > 0);
+        }
+    }
 }
 
 struct ShortcutIvars {
@@ -623,6 +747,15 @@ pub fn show(mtm: MainThreadMarker) {
     window.makeKeyAndOrderFront(None);
 }
 
+/// Refreshes the MCP status and connected client summary if the settings window is open.
+pub fn refresh_mcp_status() {
+    CONTROLLER.with_borrow(|c| {
+        if let Some(controller) = c.as_ref() {
+            controller.update_mcp_controls();
+        }
+    });
+}
+
 /// Rebuilds the window in the same place after a checkbox showed or hid part of the settings.
 /// Deferred to the next loop, otherwise the window would close in the middle of handling a click on its own checkbox.
 fn rebuild_later() {
@@ -760,6 +893,7 @@ fn general_tab(mtm: MainThreadMarker, controller: &Controller) -> Retained<NSVie
     let upload_on = checkbox(mtm, "Upload to S3-compatible storage", current.upload, controller, sel!(toggleUpload:));
     let links_on =
         checkbox(mtm, "Follow kadro:// links from other apps", current.links_enabled, controller, sel!(toggleLinks:));
+    let mcp_on = checkbox(mtm, "Enable MCP integration", current.mcp_enabled, controller, sel!(toggleMcp:));
     let main_rows = vec![
         Row::Field("Autostart", view(&login)),
         Row::Field("Menu bar", view(&hide_icon)),
@@ -770,6 +904,39 @@ fn general_tab(mtm: MainThreadMarker, controller: &Controller) -> Retained<NSVie
     if current.links_enabled {
         advanced_rows
             .push(Row::Field("", inline(mtm, &radios(mtm, current.links, controller, sel!(changeLinkPolicy:)))));
+    }
+    advanced_rows.push(Row::Field("MCP", view(&mcp_on)));
+    if current.mcp_enabled {
+        let mcp_status = label(mtm, "");
+        mcp_status.setFont(Some(&glass::tabular_font(12.0)));
+        mcp_status.setLineBreakMode(NSLineBreakMode::ByTruncatingMiddle);
+        let mcp_clients = label(mtm, "");
+        mcp_clients.setFont(Some(&glass::tabular_font(11.5)));
+        mcp_clients.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        mcp_clients.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+        let copy_config = unsafe {
+            NSButton::buttonWithTitle_target_action(
+                ns_string!("Copy Configuration…"),
+                Some(controller),
+                Some(sel!(showMcpCopyMenu:)),
+                mtm,
+            )
+        };
+        let revoke = unsafe {
+            NSButton::buttonWithTitle_target_action(
+                ns_string!("Revoke Permissions"),
+                Some(controller),
+                Some(sel!(revokeMcpPermissions:)),
+                mtm,
+            )
+        };
+        let _ = controller.ivars().mcp_status.set(mcp_status.clone());
+        let _ = controller.ivars().mcp_clients.set(mcp_clients.clone());
+        let _ = controller.ivars().mcp_revoke.set(revoke.clone());
+        controller.update_mcp_controls();
+        advanced_rows.push(Row::Wide("Status", view(&mcp_status)));
+        advanced_rows.push(Row::Wide("Clients", view(&mcp_clients)));
+        advanced_rows.push(Row::Field("", inline(mtm, &[view(&copy_config), view(&revoke)])));
     }
     sections(mtm, &[("", &main_rows), ("Advanced", &advanced_rows)])
 }
