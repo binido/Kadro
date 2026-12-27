@@ -15,7 +15,7 @@ Capture a detail, mark up an idea, copy text, or save a whole scrolling page.</p
 <p>
 <a href="https://github.com/binido/Kadro/releases/latest"><b>Download for Mac</b></a> ·
 <a href="#install">Install</a> · <a href="#features">Features</a> ·
-<a href="docs/guide.md">User guide</a> · <a href="CONTRIBUTING.md">Contribute</a>
+<a href="docs/guide.md">User guide</a> · <a href="docs/mcp.md">MCP server</a> · <a href="CONTRIBUTING.md">Contribute</a>
 </p>
 <img src="docs/images/hero.png" width="900" alt="Kadro's native editor annotating capture settings with an arrow, rectangle and gradient backdrop">
 <p><sub>Real Kadro 0.14.0 windows. Annotations and the presentation background were made in Kadro.</sub></p>
@@ -61,7 +61,9 @@ name, date or the text inside it in the Library.
 </tr>
 </table>
 
-See the [full user guide](docs/guide.md) for every tool, setting and `kadro://` automation link.
+See the [full user guide](docs/guide.md) for every tool, setting and `kadro://` automation link,
+or the [MCP server guide](docs/mcp.md) to connect Codex, Claude Code, or OpenCode through the
+optional `kadro-mcp` adapter.
 
 ## Install
 
@@ -101,6 +103,10 @@ Access keys are stored in macOS Keychain. Choose a temporary link, a public link
 anyone with a usable share link may be able to view the image. **Test Connection** uploads and
 deletes a small test file in your bucket.
 
+Optional [MCP integration](docs/mcp.md) is off by default and communicates only over a private
+local Unix socket with explicit client approval. Note that an MCP client receiving screenshots or
+OCR text from Kadro may send that data to an external AI model provider.
+
 ## Build from source
 
 You need macOS 14+, a current stable Rust toolchain and Xcode Command Line Tools.
@@ -114,6 +120,12 @@ cd Kadro
 The app is written to `build/Kadro.app`. Copy it to `/Applications` before enabling launch at login.
 The script signs ad hoc unless `KADRO_SIGN_IDENTITY` specifies a signing identity; rebuilding an
 ad-hoc app can require granting Screen Recording access again.
+
+To also build the optional `kadro-mcp` stdio server (not required for `Kadro.app`):
+
+```sh
+cargo build --release --locked -p kadro-mcp
+```
 
 For development setup, checks and a source map, see [CONTRIBUTING.md](CONTRIBUTING.md).
 

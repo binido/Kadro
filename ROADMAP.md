@@ -48,6 +48,7 @@ A version is done when all of these hold:
 | 0.12 | Screenshot library | Done |
 | 0.13 | URL scheme and app behavior | Done |
 | 0.14 | Visual polish | Done |
+| 0.15 | Liquid Glass UI & optional MCP server | In progress |
 | 1.0 | Complete, polished release | Planned |
 
 Update the status column in the PR that ships each version.
@@ -300,6 +301,24 @@ Features:
 - **New icon.** A piece taken out of a square screen and moved aside, the capture of an area. Light body and orange piece on a graphite tile for the app, one-colour template in the menu bar.
 
 Done when: every item in this section is fixed and checked by hand.
+
+## Optional MCP integration (`kadro-mcp`)
+
+**Goal:** let external AI agents (Codex, Claude Code, OpenCode) use Kadro's local capture, OCR,
+library, editing and upload capabilities without adding background load or SDK dependencies to `Kadro.app`.
+
+Features:
+
+- **Separate `kadro-mcp` stdio binary** using the official Rust `rmcp` SDK; shipped as a standalone
+  release archive rather than inside the DMG.
+- **Private local IPC** over a `0600` Unix Domain Socket inside a `0700` Application Support
+  directory, off by default with zero threads or sockets until enabled in Settings → General → Advanced.
+- **Explicit client authorization and per-operation prompts:** kernel peer UID/PID/path and parent
+  process inspection, per-client approval and revocation, confirmation alerts for non-interactive
+  captures, library access and S3 uploads, and opaque `image_id` handles preventing arbitrary
+  filesystem access.
+- **17 typed tools** reusing Kadro's capture, Apple Vision OCR/QR, library index, Core Graphics /
+  AppKit document rendering, confined export and S3 SigV4 upload engines.
 
 ## 1.0 — Complete release
 
