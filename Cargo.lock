@@ -271,7 +271,7 @@ dependencies = [
 
 [[package]]
 name = "kadro"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "block2",
  "dispatch2",
@@ -292,11 +292,11 @@ dependencies = [
 
 [[package]]
 name = "kadro-ipc"
-version = "0.15.0"
+version = "0.16.0"
 
 [[package]]
 name = "kadro-mcp"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "kadro-ipc",
  "rmcp",
