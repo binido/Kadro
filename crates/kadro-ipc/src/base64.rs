@@ -28,16 +28,13 @@ pub fn encode(input: &[u8]) -> String {
 
 /// Decodes standard padded base64 into bytes. Returns None on invalid input.
 pub fn decode(input: &str) -> Option<Vec<u8>> {
-    let bytes = input.as_bytes();
-    if bytes.is_empty() {
-        return Some(Vec::new());
-    }
-    if !bytes.len().is_multiple_of(4) {
+    let (chunks, remainder) = input.as_bytes().as_chunks::<4>();
+    if !remainder.is_empty() {
         return None;
     }
-    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
-    for (index, chunk) in bytes.chunks_exact(4).enumerate() {
-        let is_last = (index + 1) * 4 == bytes.len();
+    let mut out = Vec::with_capacity(chunks.len() * 3);
+    for (index, chunk) in chunks.iter().enumerate() {
+        let is_last = index + 1 == chunks.len();
         let v0 = decode_byte(chunk[0])?;
         let v1 = decode_byte(chunk[1])?;
         out.push((v0 << 2) | (v1 >> 4));
