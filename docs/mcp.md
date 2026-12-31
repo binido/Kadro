@@ -1,14 +1,15 @@
 # Kadro MCP server
 
-[← README](../README.md) · [Русский README](../README.ru.md) · [User guide](guide.md)
+[← README](../README.md) · [User guide](guide.md)
 
 `kadro-mcp` is an optional local [Model Context Protocol (MCP)](https://modelcontextprotocol.io/)
 stdio adapter that lets AI coding agents such as Codex, Claude Code, and OpenCode trigger Kadro
 captures, run offline Apple Vision OCR and QR detection, search your screenshot library, and export
 images through the running `Kadro.app`.
 
-MCP integration is **off by default**. Users who do not enable it run no IPC listener, open no
-socket, spawn no extra threads, and do not need to install `kadro-mcp`.
+MCP integration is **off by default**. For ordinary screenshots, install only [Kadro.app](../README.md#install).
+To use the 11 MCP tools, install the matching adapter, [enable integration](#enable-and-disable-in-kadro)
+and [configure your client](#client-configuration).
 
 ## Architecture
 
@@ -33,56 +34,57 @@ Kadro.app (native AppKit main thread, ScreenCaptureKit, Apple Vision, Core Graph
 
 ### From a GitHub release
 
-Download `kadro-mcp-<version>-arm64.tar.gz` from the
-[latest release](https://github.com/binido/Kadro/releases/latest) and place the binary on your `PATH`:
+Download the Apple Silicon archive from the [latest release](https://github.com/binido/Kadro/releases/latest).
+In the download directory, run the following commands for 0.16.0. Adjust the version for other releases.
 
 ```sh
-tar -xzf kadro-mcp-*-arm64.tar.gz
-install -m 755 kadro-mcp /usr/local/bin/kadro-mcp
+tar -xzf kadro-mcp-0.16.0-arm64.tar.gz
+mkdir -p "$HOME/.local/bin"
+install -m 755 kadro-mcp "$HOME/.local/bin/kadro-mcp"
 ```
 
-> [!NOTE]
-> Like `Kadro.app`, release binaries are ad-hoc signed. If macOS Gatekeeper blocks `kadro-mcp`
-> on first run, inspect the binary and remove the quarantine attribute only if you trust the download:
-> `xattr -d com.apple.quarantine /usr/local/bin/kadro-mcp`.
+Release binaries are signed ad hoc. If macOS blocks the binary, review the
+[first-launch instructions](../README.md#install).
 
 ### From source
 
-```sh
-git clone https://github.com/binido/Kadro.git
-cd Kadro
-cargo build --release --locked -p kadro-mcp
-install -m 755 target/release/kadro-mcp /usr/local/bin/kadro-mcp
-```
-
-To build, sign, and package the release tarball locally:
+With the [build prerequisites](../README.md#build-from-source) installed, run these commands
+from the repository root. The script signs the adapter and packages a release archive.
 
 ```sh
 ./scripts/bundle-mcp.sh
+mkdir -p "$HOME/.local/bin"
+install -m 755 build/mcp/kadro-mcp "$HOME/.local/bin/kadro-mcp"
 ```
 
 ## Enable and disable in Kadro
 
 1. Open **Kadro → Settings → General → Advanced**.
 2. Check **Enable MCP integration**.
-3. Use **Copy Configuration…** to copy a ready-to-paste snippet for Claude Code, Codex, OpenCode,
+3. Use **Copy Configuration…** to copy a configuration snippet for Claude Code, Codex, OpenCode,
    or generic JSON clients.
-4. Click **Revoke Permissions** at any time to disconnect all active sessions and forget all
-   "Always Allow" clients.
+4. Check the executable path in the snippet. After loading it in your client, call `get_status`
+   and approve the connection in Kadro. If `kadro_running` is false, check that the app is open
+   and integration is enabled.
+
+**Revoke Permissions** disconnects active sessions and clears remembered approvals.
 
 Unchecking **Enable MCP integration** immediately closes every active MCP session, cancels any
 pending MCP capture or prompt, removes `kadro.sock`, and deletes temporary session images.
 
 ## Client configuration
 
-Replace `/usr/local/bin/kadro-mcp` below with the path where you installed `kadro-mcp`.
+Run `echo "$HOME/.local/bin/kadro-mcp"` to see the absolute path for the installation above.
+Use that path for the executable in copied snippets and in the examples below. Kadro checks
+Homebrew, `/usr/local/bin` and the app’s executable directory when suggesting a path. It does
+not check `~/.local/bin`.
 
 ### Codex
 
-Using the CLI:
+To register the adapter from a terminal, run
 
 ```sh
-codex mcp add kadro -- /usr/local/bin/kadro-mcp
+codex mcp add kadro -- "$HOME/.local/bin/kadro-mcp"
 ```
 
 Or in `~/.codex/config.toml` (or a trusted project's `.codex/config.toml`):
@@ -97,10 +99,10 @@ Verify with `codex mcp list` or `/mcp` inside a Codex session.
 
 ### Claude Code
 
-Using the CLI:
+To register the adapter from a terminal, run
 
 ```sh
-claude mcp add --transport stdio kadro -- /usr/local/bin/kadro-mcp
+claude mcp add --transport stdio kadro -- "$HOME/.local/bin/kadro-mcp"
 ```
 
 Add `-s user` to make it available across all projects, or `-s project` to write `.mcp.json`.
@@ -139,6 +141,11 @@ In `~/.config/opencode/opencode.jsonc` (or project `opencode.json`):
 ```
 
 ## Tools
+
+For a first capture, call `capture_region` with `{"include_image": false}` and select a region.
+Pass the returned `image_id` to `recognize_text` in the same session. This sends the recognized
+text to the client without attaching the screenshot. Capture tools default to `save: false`.
+Set `save` to `true` to keep a file in the screenshots folder after the session ends.
 
 All image operations reference opaque handles (`img_...` for images created during the current MCP
 session, or `lib_...` for entries returned by `search_library`). Arbitrary filesystem paths are
@@ -192,7 +199,8 @@ fail cleanly with `capture_in_progress`.
 - **IPC frame cap:** `16 MiB` per message.
 - **Library search cap:** `50` items per call (`20` by default); text excerpts truncated to `240`
   characters.
-- **Timeouts and cancellation:** interactive captures default to `120 s` (configurable `5..=300 s`);
+- **Timeouts and cancellation:** interactive captures default to `120 s`. Screen, active window and
+  repeat captures default to `60 s`. Set `timeout_seconds` between `5` and `300`.
   MCP client cancellation (`notifications/cancelled`) immediately aborts any open overlay, scroll
   HUD, or confirmation alert in Kadro.
 

@@ -1,22 +1,26 @@
 # Kadro roadmap
 
-This file lives in the repository while Kadro grows from the 0.1 capture utility to 1.0. Each version below is one large feature. 1.0 is the release where every feature in this plan is shipped.
+Kadro 0.16.0 includes a separate, optional MCP adapter. See the [user guide](docs/guide.md)
+for current features and the [MCP guide](docs/mcp.md) for setup and tool permissions.
+
+The milestones through 0.14 preserve the original release plans. Some features were later
+retired. The [0.16 changes](#016-changes) summarise what changed for existing users.
 
 The feature list comes from the gap between Kadro and Shottr 1.9.3, read from Shottr's interface, settings, menus and URL scheme. Kadro reimplements the behavior. It does not copy Shottr's code, artwork or wording.
 
 ## Versioning
 
-- `0.MINOR.0` adds one large feature from this plan.
+- `0.MINOR.0` marks a feature release or a change in scope.
 - `0.MINOR.PATCH` fixes bugs in a released minor version and adds no features.
-- `1.0.0` ships when every version below up to 0.14 is released and the 1.0 checklist passes.
+- `1.0.0` ships when the 1.0 checklist passes.
 
 To release a version:
 
-1. Bump `version` in `Cargo.toml` in the PR that finishes the feature.
+1. Update the versions in the root and crate manifests and refresh `Cargo.lock`.
 2. Merge the PR into `main`.
 3. Push the tag: `git tag vX.Y.Z && git push origin vX.Y.Z`.
-4. The release workflow checks that the tag matches `Cargo.toml`, builds `Kadro-X.Y.Z-arm64.dmg` and creates a draft release.
-5. Review the draft on GitHub and publish it.
+4. The release workflow checks that the tag matches `Cargo.toml`, creates a draft release and attaches both `Kadro-X.Y.Z-arm64.dmg` and `kadro-mcp-X.Y.Z-arm64.tar.gz`.
+5. Check both downloads and review the draft on GitHub before publishing.
 
 ## Done means
 
@@ -25,10 +29,10 @@ A version is done when all of these hold:
 - Every feature listed for it works from the menu bar menu, its shortcut and its settings, where the version adds those.
 - New settings appear in the preferences window in the existing layout: right-aligned labels, grouped sections, Space Grotesk and Lucide icons on native controls.
 - Non-trivial logic has a test: coordinate math, file naming, format choice, parsing.
-- `cargo clippy --all-targets -- -D warnings` and `cargo test` pass.
+- The [workspace checks](CONTRIBUTING.md#check-your-change) pass.
 - Idle CPU stays at 0%. With no editor or library window open, idle memory stays under 20 MB until the editor is first opened and under 30 MB after that. The first editor window loads AppKit window and toolbar machinery that stays resident, about 13 MB, and must not grow with further sessions.
 - README describes the new feature.
-- The version is tagged and its draft release has the DMG.
+- The version is tagged and its draft release has both downloads.
 
 ## Status
 
@@ -44,16 +48,21 @@ A version is done when all of these hold:
 | 0.8 | Backgrounds and window frames | Done |
 | 0.9 | Text and QR recognition | Done |
 | 0.10 | Scrolling capture | Done |
-| 0.11 | Upload and share links | Done |
+| 0.11 | Upload and share links | Retired in 0.16 |
 | 0.12 | Screenshot library | Done |
-| 0.13 | URL scheme and app behavior | Done |
+| 0.13 | URL scheme and app behavior | URL scheme retired in 0.16 |
 | 0.14 | Visual polish | Done |
-| 0.15 | Liquid Glass UI & optional MCP server | In progress |
+| 0.15 | Liquid Glass interface | Done |
+| 0.16 | Optional MCP adapter and compact settings | Done |
 | 1.0 | Complete, polished release | Planned |
 
 Update the status column in the PR that ships each version.
 
 ---
+
+> [!NOTE]
+> The following 0.1–0.14 sections are historical. See [0.16 changes](#016-changes)
+> for removed features and [the guide](docs/guide.md) for current controls.
 
 ## 0.1 — Capture utility (shipped)
 
@@ -302,34 +311,32 @@ Features:
 
 Done when: every item in this section is fixed and checked by hand.
 
-## Optional MCP integration (`kadro-mcp`)
+## 0.15 — Liquid Glass (shipped)
 
-**Goal:** let external AI agents (Codex, Claude Code, OpenCode) use Kadro's local capture, OCR,
-library and export capabilities without adding background load or SDK dependencies to `Kadro.app`.
+The editor and other windows gained updated native controls and materials.
 
-Features:
+## 0.16 changes
 
-- **Separate `kadro-mcp` stdio binary** using the official Rust `rmcp` SDK; shipped as a standalone
-  release archive rather than inside the DMG.
-- **Private local IPC** over a `0600` Unix Domain Socket inside a `0700` Application Support
-  directory, off by default with zero threads or sockets until enabled in Settings → General → Advanced.
-- **Explicit client authorization and per-operation prompts:** kernel peer UID/PID/path and parent
-  process inspection, per-client approval and revocation, confirmation alerts for non-interactive
-  captures and library access, and opaque `image_id` handles preventing arbitrary filesystem access.
-- **11 typed tools** reusing Kadro's capture, Apple Vision OCR/QR, library index and confined
-  export engines.
+- Settings tabs now share a fixed window size. Scroll inside a tab to reach additional controls.
+- The separate [MCP adapter](docs/mcp.md) exposes 11 tools for status, capture, recognition,
+  library access and export. Integration is off by default.
+- S3 uploads, the `kadro://` URL scheme and automatic update checks were removed.
+  Use the [releases page](https://github.com/binido/Kadro/releases) to check for updates.
+- Choose PNG, JPEG or HEIC explicitly. Automatic format selection, two-frame GIF export,
+  printing, manual rasterisation and uncropping were removed.
+- Window capture offers No shadow and Transparent. Use Backdrop in the editor for a coloured
+  background. The menu bar icon stays visible and capture confirmations use an in-app pop-up.
 
 ## 1.0 — Complete release
 
-**Goal:** everything above, finished and dependable.
+The checklist applies to features still supported in the release candidate.
 
 Checklist:
 
-- Every version from 0.2 to 0.14 is released.
 - Full manual pass of every feature on a single display and on two displays with different scales.
 - Performance budgets hold: idle CPU 0%, idle memory under 20 MB before the editor is first opened and under 30 MB after, capture to clipboard under 300 ms on a 5K display.
 - No leak growth across 100 captures, editor sessions and pins.
-- README covers every feature, shortcut, setting and URL.
+- README and guides cover supported features, shortcuts, settings and MCP tools.
 - Signing with a Developer ID and notarization, if an Apple Developer account is available. Without it the DMG stays ad-hoc signed and README explains how to open it.
 
 ## Not planned
@@ -338,5 +345,5 @@ These exist in Shottr and are left out on purpose:
 
 - Licensing, purchases and activation.
 - Usage telemetry.
-- Shottr Cloud, a service specific to Shottr. S3-compatible upload covers sharing.
+- Shottr Cloud, a service specific to Shottr.
 - Splash and onboarding screens.

@@ -9,4 +9,4 @@ anything you could not test.
 
 - [ ] The change is focused on one problem.
 - [ ] Relevant checks pass (format, Clippy and tests for code; links and rendering for docs).
-- [ ] User-facing documentation is updated, including both README languages where applicable.
+- [ ] User-facing documentation is updated, including relevant screenshots where applicable.

@@ -10,9 +10,9 @@ For a large feature or a change to capture, saving or permissions, open an issue
 problem and intended behaviour before investing in an implementation. Small fixes can go straight
 into a pull request.
 
-Use English for shared documentation and pull request descriptions where possible. Keep
-[README.md](README.md) and [README.ru.md](README.ru.md) in sync when changing user-facing information.
-The detailed feature and settings reference lives in [docs/guide.md](docs/guide.md).
+Use English for shared documentation and pull request descriptions where possible. Update the
+[README](README.md) and [user guide](docs/guide.md) for user-facing changes. Document changes
+to tools, permissions and client setup in the [MCP guide](docs/mcp.md).
 
 ## Report a bug or suggest a feature
 
@@ -31,12 +31,12 @@ Use a Mac running macOS 14 or later, a current stable Rust toolchain and Xcode C
 The published DMG is built for Apple Silicon. Intel builds are not covered by the release workflow.
 
 ```sh
-git clone https://github.com/YOUR-USERNAME/Kadro.git
+git clone https://github.com/binido/Kadro.git
 cd Kadro
 cargo run
 ```
 
-Fork the repository first if you plan to submit a pull request. `cargo run` starts the unbundled app;
+For a pull request, clone your fork instead. `cargo run` starts the unbundled app;
 Screen Recording permission is associated with the launching terminal, and launch at login is
 unavailable. Avoid running a second copy alongside an installed Kadro when testing global shortcuts.
 
@@ -75,7 +75,7 @@ is the quickest way to find your place.
   line only when it warns about something that would break.
 - Every `unsafe` block gets a `// SAFETY:` comment explaining why it holds.
 - AppKit objects are touched only on the main thread. Functions that need it take a
-  `MainThreadMarker`; slow work (encoding, files, network, OCR) runs in the background.
+  `MainThreadMarker`; slow work (encoding, files, OCR) runs in the background.
 - Coordinates differ by API: Core Graphics and ScreenCaptureKit put the origin at the top left of
   the main display, Cocoa at the bottom left. Comments near conversions say which one is in use.
 - Image sizes are in pixels, UI sizes in points; the screenshot scale converts between them.
@@ -98,11 +98,13 @@ Run the checks used by the release workflow from the repository root:
 
 ```sh
 cargo fmt --check
-cargo clippy --all-targets --locked -- -D warnings
-cargo test
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
 ```
 
-Tests live alongside the Rust modules; OCR and scrolling fixtures are in `tests/fixtures`.
+The workspace checks include the app, IPC library and MCP adapter. Plain `cargo test` runs only
+the app tests. Adapter integration tests live in `crates/kadro-mcp/tests`. The app’s OCR and
+scrolling fixtures are in `tests/fixtures`.
 Add a small regression test for non-trivial logic such as coordinates, naming, parsing or image
 stitching. A documentation-only change needs link, spelling and rendering checks rather than new
 Rust tests.

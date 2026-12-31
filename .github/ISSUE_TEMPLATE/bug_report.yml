@@ -6,7 +6,7 @@ body:
     attributes:
       label: Kadro version
       description: Find it in Settings → About. For a local build, include the commit.
-      placeholder: 0.14.0
+      placeholder: 0.16.0
     validations:
       required: true
   - type: input
