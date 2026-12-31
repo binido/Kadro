@@ -8,16 +8,16 @@ use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, 
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSApplication, NSBeep, NSBezelStyle, NSButton, NSCellImagePosition, NSColor,
     NSControl, NSControlStateValueOff, NSControlStateValueOn, NSControlTextEditingDelegate, NSEvent,
-    NSEventModifierFlags, NSFontAttributeName, NSForegroundColorAttributeName, NSGridCell, NSGridCellPlacement,
-    NSGridView, NSImageView, NSLayoutAttribute, NSLineBreakMode, NSMenu, NSMenuItem, NSModalResponseOK, NSOpenPanel,
-    NSPopUpButton, NSResponder, NSStackView, NSTabView, NSTabViewController, NSTabViewControllerTabStyle,
-    NSTabViewItem, NSTextAlignment, NSTextField, NSTextFieldDelegate, NSUserInterfaceItemIdentification,
-    NSUserInterfaceLayoutOrientation, NSView, NSViewController, NSWindow, NSWindowCollectionBehavior,
-    NSWindowStyleMask, NSWindowToolbarStyle, NSWorkspace,
+    NSEventModifierFlags, NSFontAttributeName, NSForegroundColorAttributeName, NSGridCellPlacement, NSGridView,
+    NSImageView, NSLayoutAttribute, NSLayoutConstraintOrientation, NSLayoutPriorityFittingSizeCompression,
+    NSLineBreakMode, NSMenu, NSMenuItem, NSModalResponseOK, NSOpenPanel, NSPopUpButton, NSResponder, NSScrollView,
+    NSStackView, NSTabView, NSTabViewController, NSTabViewControllerTabStyle, NSTabViewItem, NSTextAlignment,
+    NSTextField, NSTextFieldDelegate, NSUserInterfaceItemIdentification, NSUserInterfaceLayoutOrientation, NSView,
+    NSViewController, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask, NSWindowToolbarStyle, NSWorkspace,
 };
 use objc2_foundation::{
-    NSArray, NSAttributedString, NSDictionary, NSLocale, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRange,
-    NSRect, NSSize, NSString, NSURL, ns_string,
+    NSArray, NSAttributedString, NSDictionary, NSLocale, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect,
+    NSSize, NSString, NSURL, ns_string,
 };
 use objc2_service_management::{SMAppService, SMAppServiceStatus};
 
@@ -32,8 +32,7 @@ use crate::{assets, glass, keys, library, mcp, output, recognize};
 
 const MARGIN: f64 = 24.0;
 const FIELD_WIDTH: f64 = 240.0;
-/// Largest window content width it can be stretched to.
-const MAX_WIDTH: f64 = 1000.0;
+const PAGE_SIZE: NSSize = NSSize::new(600.0, 522.0);
 const SHORTCUT_WIDTH: f64 = 140.0;
 const REPOSITORY_URL: &str = "https://github.com/binido/Kadro";
 const LICENSE_URL: &str = "https://github.com/binido/Kadro/blob/main/LICENSE";
@@ -630,7 +629,7 @@ fn rebuild_later() {
         let frame = old.frame();
         old.close();
         let window = build_window(mtm);
-        window.setFrameTopLeftPoint(NSPoint::new(frame.origin.x, frame.origin.y + frame.size.height));
+        window.setFrame_display(frame, false);
         window.makeKeyAndOrderFront(None);
         WINDOW.set(Some(window));
     });
@@ -643,21 +642,6 @@ define_class!(
     struct Tabs;
 
     impl Tabs {
-        // A new tab gets the current window width, otherwise the window jumps to the width the tab was created with.
-        #[unsafe(method(tabView:willSelectTabViewItem:))]
-        fn will_select(&self, tab_view: &NSTabView, item: Option<&NSTabViewItem>) {
-            let page = item.and_then(|item| item.viewController(self.mtm()));
-            if let (Some(page), Some(window)) = (page, self.view().window()) {
-                let width = window.contentView().map_or(0.0, |view| view.frame().size.width);
-                let height = page.preferredContentSize().height;
-                page.setPreferredContentSize(NSSize::new(width, height));
-                limit(&window, window.contentMinSize().width, height);
-            }
-            unsafe {
-                let _: () = msg_send![super(self), tabView: tab_view, willSelectTabViewItem: item];
-            }
-        }
-
         #[unsafe(method(tabView:didSelectTabViewItem:))]
         fn did_select(&self, tab_view: &NSTabView, item: Option<&NSTabViewItem>) {
             unsafe {
@@ -685,13 +669,20 @@ fn build_window(mtm: MainThreadMarker) -> Retained<NSWindow> {
         ("Shortcuts", assets::KEYBOARD, shortcuts_tab(mtm, &controller)),
         ("About", assets::INFO, about_tab(mtm, &controller)),
     ];
-    // All tabs share the width of the widest one, each has its own height.
-    let width = pages.iter().map(|(_, _, view)| view.frame().size.width).fold(0.0, f64::max);
     for (title, icon, view) in pages {
+        let scroll = NSScrollView::initWithFrame(NSScrollView::alloc(mtm), NSRect::new(NSPoint::ZERO, PAGE_SIZE));
+        scroll.setDrawsBackground(false);
+        scroll.setHasVerticalScroller(true);
+        scroll.setAutohidesScrollers(true);
+        view.setTranslatesAutoresizingMaskIntoConstraints(false);
+        scroll.setDocumentView(Some(&view));
+        let clip = scroll.contentView();
+        view.widthAnchor().constraintEqualToAnchor(&clip.widthAnchor()).setActive(true);
+        view.leadingAnchor().constraintEqualToAnchor(&clip.leadingAnchor()).setActive(true);
+        view.topAnchor().constraintEqualToAnchor(&clip.topAnchor()).setActive(true);
+
         let page = NSViewController::new(mtm);
-        page.setView(&view);
-        // Otherwise the window takes the default size and pushes the content to the bottom.
-        page.setPreferredContentSize(NSSize::new(width, view.frame().size.height));
+        page.setView(&scroll);
         page.setTitle(Some(&NSString::from_str(title)));
         let item = NSTabViewItem::tabViewItemWithViewController(&page);
         item.setImage(assets::icon(icon, 20.0).as_deref());
@@ -702,16 +693,9 @@ fn build_window(mtm: MainThreadMarker) -> Retained<NSWindow> {
     }
 
     let window = NSWindow::windowWithContentViewController(&tabs);
-    window.setStyleMask(NSWindowStyleMask::Titled | NSWindowStyleMask::Closable | NSWindowStyleMask::Resizable);
-    if let Some(page) = tabs
-        .tabViewItems()
-        .iter()
-        .nth(tabs.selectedTabViewItemIndex().max(0) as usize)
-        .and_then(|item| item.viewController(mtm))
-    {
-        limit(&window, width, page.preferredContentSize().height);
-    }
+    window.setStyleMask(NSWindowStyleMask::Titled | NSWindowStyleMask::Closable);
     window.setToolbarStyle(NSWindowToolbarStyle::Preference);
+    window.setContentSize(PAGE_SIZE);
     window.setCollectionBehavior(NSWindowCollectionBehavior::FullScreenNone);
     // The window is reused on the next open, WINDOW holds it.
     unsafe { window.setReleasedWhenClosed(false) };
@@ -719,18 +703,39 @@ fn build_window(mtm: MainThreadMarker) -> Retained<NSWindow> {
     window
 }
 
-/// The window stretches only in width, from `min_width` to [`MAX_WIDTH`]. The tab sets the height.
-fn limit(window: &NSWindow, min_width: f64, height: f64) {
-    window.setContentMinSize(NSSize::new(min_width, height));
-    window.setContentMaxSize(NSSize::new(MAX_WIDTH, height));
+define_class!(
+    /// Start at the top even when the page is shorter than its viewport.
+    #[unsafe(super(NSView, NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    struct SettingsPage;
+
+    impl SettingsPage {
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool { true }
+    }
+);
+
+fn settings_page(mtm: MainThreadMarker, content: &NSView, centered: bool) -> Retained<NSView> {
+    let frame = NSRect::new(NSPoint::ZERO, PAGE_SIZE);
+    let page: Retained<SettingsPage> = unsafe { msg_send![SettingsPage::alloc(mtm), initWithFrame: frame] };
+    content.setTranslatesAutoresizingMaskIntoConstraints(false);
+    page.addSubview(content);
+    content.topAnchor().constraintEqualToAnchor_constant(&page.topAnchor(), MARGIN).setActive(true);
+    content.bottomAnchor().constraintEqualToAnchor_constant(&page.bottomAnchor(), -MARGIN).setActive(true);
+    if centered {
+        content.centerXAnchor().constraintEqualToAnchor(&page.centerXAnchor()).setActive(true);
+    } else {
+        content.leadingAnchor().constraintEqualToAnchor_constant(&page.leadingAnchor(), MARGIN).setActive(true);
+        content.trailingAnchor().constraintEqualToAnchor_constant(&page.trailingAnchor(), -MARGIN).setActive(true);
+    }
+    page.into_super()
 }
 
 /// Settings table row.
 enum Row {
     Field(&'static str, Retained<NSView>),
-    /// Row whose control stretches with the window.
+    /// Row whose control fills the available width.
     Wide(&'static str, Retained<NSView>),
-    Note(Retained<NSView>),
     /// Row with a checkbox in place of the label.
     Check(Retained<NSView>, Retained<NSView>),
 }
@@ -743,13 +748,13 @@ fn general_tab(mtm: MainThreadMarker, controller: &Controller) -> Retained<NSVie
     let main_rows = vec![Row::Field("Autostart", view(&login))];
     let mut advanced_rows = vec![Row::Field("MCP", view(&mcp_on))];
     if current.mcp_enabled {
-        let mcp_status = label(mtm, "");
+        let mcp_status = NSTextField::wrappingLabelWithString(ns_string!(""), mtm);
         mcp_status.setFont(Some(&glass::tabular_font(12.0)));
-        mcp_status.setLineBreakMode(NSLineBreakMode::ByTruncatingMiddle);
-        let mcp_clients = label(mtm, "");
+
+        let mcp_clients = NSTextField::wrappingLabelWithString(ns_string!(""), mtm);
         mcp_clients.setFont(Some(&glass::tabular_font(11.5)));
         mcp_clients.setTextColor(Some(&NSColor::secondaryLabelColor()));
-        mcp_clients.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+
         let copy_config = unsafe {
             NSButton::buttonWithTitle_target_action(
                 ns_string!("Copy Configuration…"),
@@ -859,10 +864,10 @@ fn saving_tab(mtm: MainThreadMarker, controller: &Controller) -> Retained<NSView
     let tokens = label(mtm, "Tokens: {date} {time} {mode} {app}");
     tokens.setFont(Some(&assets::font(11.5)));
     tokens.setTextColor(Some(&NSColor::secondaryLabelColor()));
-    let preview = label(mtm, "");
+    let preview = NSTextField::wrappingLabelWithString(ns_string!(""), mtm);
     preview.setFont(Some(&glass::tabular_font(11.5)));
     preview.setTextColor(Some(&NSColor::secondaryLabelColor()));
-    preview.setLineBreakMode(NSLineBreakMode::ByTruncatingMiddle);
+
     let _ = controller.ivars().file_name_preview.set(preview.clone());
     controller.update_file_name_preview();
     let formats = radios(mtm, current.format, controller, sel!(changeFormat:));
@@ -932,8 +937,9 @@ fn editor_tab(mtm: MainThreadMarker, controller: &Controller) -> Retained<NSView
 fn shortcuts_tab(mtm: MainThreadMarker, controller: &Controller) -> Retained<NSView> {
     let how = label(
         mtm,
-        "Unchecked actions leave the menu and their shortcuts stop working.\nTo use ⇧⌘3 and ⇧⌘4, turn them off in Keyboard Shortcuts → Screenshots.",
+        "Uncheck an action to hide it and disable its shortcut.\nDisable ⇧⌘3 and ⇧⌘4 in Screenshots before use.",
     );
+    how.setFont(Some(&assets::font(12.0)));
     how.setTextColor(Some(&NSColor::secondaryLabelColor()));
     let open_settings = unsafe {
         NSButton::buttonWithTitle_target_action(
@@ -946,6 +952,7 @@ fn shortcuts_tab(mtm: MainThreadMarker, controller: &Controller) -> Retained<NSV
     open_settings.setFont(Some(&assets::font(FONT_SIZE)));
 
     let message = label(mtm, "");
+    message.setFont(Some(&assets::font(12.0)));
     // The checkbox on the left hides the action from the menu and turns its shortcut off.
     let shortcut = |action: &Action| {
         let button = ShortcutButton::new(mtm, *action, &message);
@@ -956,27 +963,29 @@ fn shortcuts_tab(mtm: MainThreadMarker, controller: &Controller) -> Retained<NSV
         check.setTag(action.index() as isize);
         Row::Check(view(&check), view(&button))
     };
-    let group_card = |title: &str, actions: &[Action]| -> Retained<NSView> {
-        let rows: Vec<_> = actions.iter().map(&shortcut).collect();
-        let grid = table(mtm, &rows, None);
-        let card = glass::card(mtm, &grid, 14.0);
+    let header = inline(mtm, &[view(&how), view(&open_settings)]);
+    let stack = NSStackView::new(mtm);
+    stack.setOrientation(NSUserInterfaceLayoutOrientation::Vertical);
+    stack.setAlignment(NSLayoutAttribute::Leading);
+    stack.setSpacing(8.0);
+    stack.addArrangedSubview(&header);
+    let (capture, screenshots) = Action::ALL.split_at(7);
+    for (title, actions) in [("Capture", capture), ("Screenshots", screenshots)] {
         let heading = label(mtm, title);
         heading.setFont(Some(&assets::semibold_font(FONT_SIZE)));
-        let stack = NSStackView::stackViewWithViews(&NSArray::from_retained_slice(&[view(&heading), view(&card)]), mtm);
-        stack.setOrientation(NSUserInterfaceLayoutOrientation::Vertical);
-        stack.setAlignment(NSLayoutAttribute::Leading);
-        stack.setSpacing(6.0);
-        view(&stack)
-    };
-    // The first seven actions capture the screen, the rest work with finished screenshots.
-    let (capture, screenshots) = Action::ALL.split_at(7);
-    let columns = side_by_side(mtm, &group_card("Capture", capture), &group_card("Screenshots", screenshots));
-    let rows = grid(
-        mtm,
-        &[Row::Note(view(&how)), Row::Note(view(&open_settings)), Row::Note(columns), Row::Note(view(&message))],
-    );
+        stack.addArrangedSubview(&heading);
+        stack.setCustomSpacing_afterView(4.0, &heading);
+        let rows: Vec<_> = actions.iter().map(&shortcut).collect();
+        let grid = table(mtm, &rows, None);
+        grid.setRowSpacing(4.0);
+        grid.columnAtIndex(1).setXPlacement(NSGridCellPlacement::Trailing);
+        let card = glass::card(mtm, &grid, 10.0);
+        stack.addArrangedSubview(&card);
+        card.widthAnchor().constraintEqualToAnchor(&stack.widthAnchor()).setActive(true);
+    }
     ShortcutButton::show(&message, "");
-    rows
+    stack.addArrangedSubview(&message);
+    settings_page(mtm, &stack, false)
 }
 
 /// Version, author, license and repository link.
@@ -1035,17 +1044,7 @@ fn about_tab(mtm: MainThreadMarker, controller: &Controller) -> Retained<NSView>
     stack.setCustomSpacing_afterView(16.0, &summary);
     stack.setCustomSpacing_afterView(16.0, &repository);
 
-    let size = stack.fittingSize();
-    let container = NSView::initWithFrame(
-        NSView::alloc(mtm),
-        NSRect::new(NSPoint::ZERO, NSSize::new(size.width + 2.0 * MARGIN, size.height + 2.0 * MARGIN)),
-    );
-    stack.setTranslatesAutoresizingMaskIntoConstraints(false);
-    container.addSubview(&stack);
-    // The block is centered in the window at any width.
-    stack.centerXAnchor().constraintEqualToAnchor(&container.centerXAnchor()).setActive(true);
-    stack.topAnchor().constraintEqualToAnchor_constant(&container.topAnchor(), MARGIN).setActive(true);
-    container
+    settings_page(mtm, &stack, true)
 }
 
 /// Grouped section cards sharing one aligned label column across the tab.
@@ -1085,74 +1084,20 @@ fn sections(mtm: MainThreadMarker, groups: &[(&str, &[Row])]) -> Retained<NSView
             card.widthAnchor().constraintEqualToAnchor(&block.widthAnchor()).setActive(true);
         }
     }
-    let size = stack.fittingSize();
-    let container = NSView::initWithFrame(
-        NSView::alloc(mtm),
-        NSRect::new(NSPoint::ZERO, NSSize::new(size.width + 2.0 * MARGIN, size.height + 2.0 * MARGIN)),
-    );
-    stack.setTranslatesAutoresizingMaskIntoConstraints(false);
-    container.addSubview(&stack);
-    stack.leadingAnchor().constraintEqualToAnchor_constant(&container.leadingAnchor(), MARGIN).setActive(true);
-    stack.trailingAnchor().constraintEqualToAnchor_constant(&container.trailingAnchor(), -MARGIN).setActive(true);
-    stack.topAnchor().constraintEqualToAnchor_constant(&container.topAnchor(), MARGIN).setActive(true);
-    container
-        .bottomAnchor()
-        .constraintGreaterThanOrEqualToAnchor_constant(&stack.bottomAnchor(), MARGIN)
-        .setActive(true);
-    container
+    settings_page(mtm, &stack, false)
 }
 
-/// Settings table with padding to the window edges.
-fn grid(mtm: MainThreadMarker, rows: &[Row]) -> Retained<NSView> {
-    let grid = table(mtm, rows, None);
-    let size = grid.fittingSize();
-    let container = NSView::initWithFrame(
-        NSView::alloc(mtm),
-        NSRect::new(NSPoint::ZERO, NSSize::new(size.width + 2.0 * MARGIN, size.height + 2.0 * MARGIN)),
-    );
-    grid.setTranslatesAutoresizingMaskIntoConstraints(false);
-    container.addSubview(&grid);
-    // The table is pinned to the top and stretches in width with the window.
-    grid.leadingAnchor().constraintEqualToAnchor_constant(&container.leadingAnchor(), MARGIN).setActive(true);
-    grid.trailingAnchor().constraintEqualToAnchor_constant(&container.trailingAnchor(), -MARGIN).setActive(true);
-    grid.topAnchor().constraintEqualToAnchor_constant(&container.topAnchor(), MARGIN).setActive(true);
-    container
-        .bottomAnchor()
-        .constraintGreaterThanOrEqualToAnchor_constant(&grid.bottomAnchor(), MARGIN)
-        .setActive(true);
-    container
-}
-
-/// Two views side by side, aligned to the top.
-fn side_by_side(mtm: MainThreadMarker, left: &NSView, right: &NSView) -> Retained<NSView> {
-    const GAP: f64 = 16.0;
-    let (l, r) = (left.fittingSize(), right.fittingSize());
-    let size = NSSize::new(l.width + GAP + r.width, l.height.max(r.height));
-    // Frames are set by hand. In a stack the short table stretches to the height of the long one and spreads its rows.
-    let pair = NSView::initWithFrame(NSView::alloc(mtm), NSRect::new(NSPoint::ZERO, size));
-    left.setFrame(NSRect::new(NSPoint::new(0.0, size.height - l.height), l));
-    right.setFrame(NSRect::new(NSPoint::new(l.width + GAP, size.height - r.height), r));
-    pair.addSubview(left);
-    pair.addSubview(right);
-    pair.widthAnchor().constraintEqualToConstant(size.width).setActive(true);
-    pair.heightAnchor().constraintEqualToConstant(size.height).setActive(true);
-    pair
-}
-
-/// Right-aligned labels for controls, headings and full-width notes.
 fn table(mtm: MainThreadMarker, rows: &[Row], fixed_label_width: Option<f64>) -> Retained<NSGridView> {
     let mut label_width: f64 = fixed_label_width.unwrap_or(0.0);
     let cells: Vec<_> = rows
         .iter()
         .map(|row| {
-            let empty = NSGridCell::emptyContentView(mtm);
             let pair = match row {
                 Row::Field(title, control) | Row::Wide(title, control) => {
                     let title = label(mtm, title);
                     label_width = label_width.max(title.fittingSize().width);
                     [view(&title), control.clone()]
                 }
-                Row::Note(note) => [note.clone(), empty],
                 Row::Check(check, control) => {
                     label_width = label_width.max(check.fittingSize().width);
                     [check.clone(), control.clone()]
@@ -1162,30 +1107,26 @@ fn table(mtm: MainThreadMarker, rows: &[Row], fixed_label_width: Option<f64>) ->
         })
         .collect();
     let grid = NSGridView::gridViewWithViews(&NSArray::from_retained_slice(&cells), mtm);
-    // Otherwise the extra window width goes to the labels instead of the controls. A table of notes only
-    // has no labels, and a zero column squeezes the window.
-    if label_width > 0.0 {
-        grid.columnAtIndex(0).setWidth(label_width);
-    }
-    grid.setRowSpacing(10.0);
+    grid.columnAtIndex(0).setWidth(label_width);
+    grid.setRowSpacing(8.0);
     grid.setColumnSpacing(12.0);
     grid.setYPlacement(NSGridCellPlacement::Center);
     grid.columnAtIndex(0).setXPlacement(NSGridCellPlacement::Trailing);
     for (index, row) in rows.iter().enumerate() {
         match row {
-            Row::Field(..) => continue,
+            Row::Field(..) => {}
             Row::Check(..) => {
                 grid.cellAtColumnIndex_rowIndex(0, index as isize).setXPlacement(NSGridCellPlacement::Leading);
-                continue;
             }
-            Row::Wide(..) => {
+            Row::Wide(_, control) => {
+                // Long paths and live status text must not set the window's minimum width.
+                control.setContentCompressionResistancePriority_forOrientation(
+                    NSLayoutPriorityFittingSizeCompression - 1.0,
+                    NSLayoutConstraintOrientation::Horizontal,
+                );
                 grid.cellAtColumnIndex_rowIndex(1, index as isize).setXPlacement(NSGridCellPlacement::Fill);
-                continue;
             }
-            Row::Note(_) => {}
         }
-        grid.mergeCellsInHorizontalRange_verticalRange(NSRange::new(0, 2), NSRange::new(index, 1));
-        grid.cellAtColumnIndex_rowIndex(0, index as isize).setXPlacement(NSGridCellPlacement::Leading);
     }
 
     grid
@@ -1198,7 +1139,7 @@ fn radio_buttons(views: &[Retained<NSView>]) -> Vec<Retained<NSButton>> {
 /// Controls in one row, like Copy and Save.
 fn inline(mtm: MainThreadMarker, views: &[Retained<NSView>]) -> Retained<NSView> {
     let stack = NSStackView::stackViewWithViews(&NSArray::from_retained_slice(views), mtm);
-    stack.setSpacing(16.0);
+    stack.setSpacing(12.0);
     view(&stack)
 }
 
